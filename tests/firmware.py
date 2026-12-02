@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Validate generated SPI-NAND artifacts without accessing a device."""
+import binascii
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev1'
+CAPACITY = 128 * 1024 * 1024
+
+
+def crc(data):
+    return binascii.crc32(data) ^ 0xffffffff
+
+
+manifest = json.loads((OUT / 'manifest.json').read_text())
+for name in ['rootfs.ubi', 'rootfs.ubifs', 'rootfs.nand.jffs2', 'kernel-reference.uImage']:
+    assert 0 < (OUT / name).stat().st_size <= CAPACITY, name
+assert manifest['flash_capacity_check']['minimum_ubi_partition_bytes'] <= CAPACITY
+ubi = (OUT / 'rootfs.ubi').read_bytes()
+assert len(ubi) % 131072 == 0
+for offset in range(0, len(ubi), 131072):
+    peb = ubi[offset:offset+131072]
+    assert peb[:4] == b'UBI#'
+    assert struct.unpack_from('>I', peb, 16)[0] == 2048
+    assert struct.unpack_from('>I', peb, 20)[0] == 4096
+    assert crc(peb[:60]) == struct.unpack_from('>I', peb, 60)[0]
+    vid = peb[2048:2112]
+    assert vid[:4] == b'UBI!' and crc(vid[:60]) == struct.unpack_from('>I', vid, 60)[0]
+fs = (OUT / 'rootfs.ubifs').read_bytes()
+assert len(fs) % 126976 == 0
+magic, checksum, _, length = struct.unpack_from('<IIQI', fs)
+assert magic == 0x06101831 and length <= len(fs)
+assert crc(fs[8:length]) == checksum
+with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
+    names = {m.name.lstrip('./') for m in archive}
+    assert 'usr/bin/camera_service-sim' not in names
+    assert 'usr/sbin/telnet-supervise' in names
+    assert 'usr/sbin/ptp4l' in names and 'usr/sbin/phc2sys' not in names
+    for name in ['passwd', 'shadow', 'group']:
+        member = archive.extractfile('./etc/' + name)
+        assert member.read() == (ROOT / 'rootfs/etc' / name).read_bytes()
+    deploy = json.load(archive.extractfile('./etc/camera/deploy.json'))
+    assert deploy['network']['ip'] == json.loads((ROOT / 'deploy.json').read_text())['network']['ip']
+for row in (OUT / 'SHA256SUMS').read_text().splitlines():
+    expected, name = row.split('  ', 1)
+    assert hashlib.sha256((OUT / name).read_bytes()).hexdigest() == expected, name
+subprocess.run(['dumpimage', '-l', str(OUT / 'kernel-reference.uImage')], check=True, stdout=subprocess.DEVNULL)
+print('PASS firmware: capacity, UBI EC/VID geometry and CRC, UBIFS superblock CRC, account preservation, Telnet/PTP payload, SHA256 and kernel FIT')

@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+sensor=${1:?sensor required}
+case "$sensor" in sc4336p|sc450ai|sc500ai|imx662) ;; *) exit 2;; esac
+cd /komod
+insmod sys_config.ko "sensors=sns0=$sensor,sns1=$sensor" board=dmeb_qfn ir_auto=1
+insmod ot_osal.ko proc_show=1
+insmod ot_mmz.ko anony=1 mmz_allocator=ot mmz=anonymous,0,0x42800000,88M mem_process_isolation=0
+insmod ot_base.ko logmpp_show=1
+for module in ot_vb ot_vca; do insmod "$module.ko"; done
+insmod ot_sys.ko profile=0
+for module in ot_rgn ot_vpp ot_vgs ot_vpss ot_vi ot_isp ot_chnl ot_rc; do insmod "$module.ko"; done
+insmod ot_venc.ko g_venc_max_chn_num=2
+for module in ot_h264e ot_h265e ot_jpege; do insmod "$module.ko"; done
+insmod ot_ive.ko save_power=1
+insmod extdrv/ot_piris.ko
+insmod extdrv/ot_sensor_i2c.ko
+for module in ot_mipi_rx ot_aiisp ot_pm ot_cipher ot_km; do insmod "$module.ko"; done

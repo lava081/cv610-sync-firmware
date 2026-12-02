@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+::sysinit:/etc/init.d/rcS
+::respawn:/usr/sbin/telnet-supervise
+::respawn:/usr/sbin/camera-supervise
+::respawn:/usr/sbin/ptp-supervise
+::respawn:/usr/sbin/ptp-observe
+ttyAMA0::respawn:/sbin/getty -L ttyAMA0 115200 vt100
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/sync
+::shutdown:/bin/umount -a -r
+::restart:/sbin/init

@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run /tmp /data /var
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=0755,size=4m tmpfs /run
+mount -t tmpfs -o mode=1777,size=8m tmpfs /tmp
+mkdir -p /run/camera /tmp/log /tmp/empty
+# /data is mounted only when supplied by the operator's verified fstab.
+# No automatic UBI attach, format, partition number or flash write.
+mount -a
+if ! awk '$2=="/data" {found=1} END{exit !found}' /proc/mounts; then
+    mount -t tmpfs -o mode=0755,size=2m tmpfs /data
+    echo 'W_CONFIG_VOLATILE: /data is RAM; configure a verified persistent volume'
+fi
+mkdir -p /data/config /data/version /data/calibration
+if [ ! -f /data/config/camera.conf ]; then
+    cp /etc/camera/camera.conf /data/config/camera.conf
+fi
+if [ ! -f /data/config/deploy.json ]; then
+    cp /etc/camera/deploy.json /data/config/deploy.json
+fi
+camera_ctl -c /data/config/camera.conf apply-deploy /data/config/deploy.json ||
+    echo 'W_DEPLOY_CONFIG: keeping the last valid application configuration'
+/usr/bin/camera_service --check-config -c /data/config/camera.conf ||
+    echo 'W_CAMERA_CONFIG: network will use the recovery defaults'
+ln -sf /data/config/camera.conf /run/camera/camera.conf
+syslogd -C64
+klogd
+for script in /etc/init.d/S[0-9][0-9]*; do
+    [ -x "$script" ] && "$script" start
+done

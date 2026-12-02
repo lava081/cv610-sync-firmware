@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+cleanup() {
+    [ -z "${child:-}" ] || kill "$child" 2>/dev/null
+}
+trap 'cleanup; exit 0' TERM INT
+while :; do
+    if [ ! -e /run/camera/ptp.enabled ]; then sleep 5; continue; fi
+    interface=$(camera_ctl -c /data/config/camera.conf get interface) || exit 1
+    domain=$(camera_ctl -c /data/config/camera.conf get ptp_domain) || exit 1
+    mode=$(camera_ctl -c /data/config/camera.conf get ptp_mode) || exit 1
+    configured_mode=$mode
+    if [ "$mode" = off ]; then rm -f /run/camera/ptp.state; sleep 5; continue; fi
+    sed "s/^domainNumber .*/domainNumber $domain/" /etc/ptp4l.conf > /run/camera/ptp4l.conf
+    echo "$mode" > /run/camera/ptp.mode
+    ptp4l -S -i "$interface" -f /run/camera/ptp4l.conf &
+    child=$!
+    while kill -0 "$child" 2>/dev/null; do
+        sleep 1
+        if [ ! -e /run/camera/ptp.enabled ]; then break; fi
+        updated=$(camera_ctl -c /data/config/camera.conf get ptp_mode)
+        [ "$updated" = "$configured_mode" ] || break
+        [ "$(camera_ctl -c /data/config/camera.conf get ptp_domain)" = "$domain" ] || break
+        [ "$(camera_ctl -c /data/config/camera.conf get interface)" = "$interface" ] || break
+    done
+    cleanup
+    wait "$child" 2>/dev/null
+    rm -f /run/camera/ptp.state
+    logger -t camera 'E_PTP_EXIT; restart in 5s'
+    sleep 5
+done

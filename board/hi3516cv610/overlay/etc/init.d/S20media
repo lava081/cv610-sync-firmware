@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "$1" in stop) exit 0;; esac
+# Preserve supplied vendor 20s-debug loader dependency order for dev1.
+# NAND/DDR partition facts must be checked before overriding MMZ parameters.
+if [ -d /sys/module/ot_sys ] && [ -d /sys/module/ot_venc ]; then touch /run/camera/media.ready; exit 0; fi
+if [ "$(uname -r)" != 5.10.221 ]; then
+    logger -t camera 'E_KERNEL_ABI: supplied modules require 5.10.221'
+    exit 1
+fi
+# The supplied loader defaults to 40 MiB Linux + 88 MiB MMZ.
+# Reject conflicting memory layouts instead of overwriting live RAM.
+os_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+if [ "$os_kb" -gt 40960 ] || [ "$os_kb" -lt 24576 ]; then
+    logger -t camera 'E_MMZ_LAYOUT: expected factory 40 MiB OS reservation'
+    exit 1
+fi
+sensor=$(camera_ctl -c /data/config/camera.conf get sensor) || exit 1
+load-camera-media "$sensor" > /tmp/log/media-load.log 2>&1 || exit 1
+for module in ot_sys ot_vi ot_isp ot_vpss ot_venc ot_h264e ot_mipi_rx; do
+    [ -d "/sys/module/$module" ] || { logger -t camera "E_MODULE_MISSING $module"; exit 1; }
+done
+if [ ! -e /dev/watchdog ] && [ -f /komod/ot_wdt.ko ]; then
+    insmod /komod/ot_wdt.ko nodeamon=1 default_margin=60 || logger -t camera 'W_WATCHDOG_DRIVER: hardware watchdog not loaded'
+fi
+touch /run/camera/media.ready

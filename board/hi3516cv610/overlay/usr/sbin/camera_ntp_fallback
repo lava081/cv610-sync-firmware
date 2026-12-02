@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Deliberate, exclusive fallback; never race PTP with a second clock servo.
+set -eu
+server=${1:?NTP server required}
+if [ -e /run/camera/ptp.enabled ] || pidof ptp4l phc2sys >/dev/null; then
+    echo 'PTP is enabled; disable/stop it before starting NTP fallback' >&2
+    exit 1
+fi
+exec ntpd -n -p "$server"

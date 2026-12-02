@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: MIT -- host/QEMU tests only, never production backend. */
+#define _POSIX_C_SOURCE 200809L
+#include "camera.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+struct media {uint8_t *data;size_t n;uint64_t next,seq;unsigned fps;struct cam_config config;struct media_health health;};
+struct media *media_open(const struct cam_config *c,const char *fixture){
+    if(!fixture)return NULL;FILE *f=fopen(fixture,"rb");if(!f)return NULL;
+    struct media *m=calloc(1,sizeof *m);if(!m){fclose(f);return NULL;}
+    m->data=malloc(CAM_MAX_FRAME);if(!m->data){fclose(f);free(m);return NULL;}
+    m->n=fread(m->data,1,CAM_MAX_FRAME,f);int extra=fgetc(f);fclose(f);
+    if(!m->n||extra!=EOF){media_close(m);return NULL;}
+    m->fps=c->fps;m->config=*c;m->next=cam_now(CLOCK_MONOTONIC);return m;
+}
+int media_poll(struct media *m,struct media_frame *f){uint64_t now=cam_now(CLOCK_MONOTONIC);if(now<m->next)return 0;m->next=now+1000000000ULL/m->fps;*f=(struct media_frame){.data=m->data,.size=m->n,.pts=++m->seq*1000000/m->fps,.capture_mono_ns=now-1000000,.exposure_us=m->config.exposure_us,.capture_correlated=1};m->health.captured++;m->health.last_capture_ns=now;return 1;}
+void media_release(struct media *m){(void)m;}
+void media_close(struct media *m){if(m){free(m->data);free(m);}}
+const char *media_name(void){return "MOCK_TEST_ONLY";}
+int media_apply(struct media *m,const struct cam_config *c){m->config=*c;m->fps=c->fps;return 0;}
+int media_command(struct media *m,const char *cmd){if(!strcmp(cmd,"idr"))return 0;if(!strcmp(cmd,"snapshot")){m->health.snapshot_state=2;return 0;}if(!strcmp(cmd,"raw")){m->health.raw_state=2;return 0;}return -1;}
+void media_health(struct media *m,struct media_health *h){*h=m->health;h->sensor_ok=h->isp_ok=1;h->exposure_us=m->config.exposure_us;h->gain_q10=m->config.gain_q10;h->color_temp=5000;}

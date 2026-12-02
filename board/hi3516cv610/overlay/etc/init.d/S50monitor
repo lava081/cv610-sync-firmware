@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "$1" in stop) exit 0;; esac
+logger -t camera 'camera/PTP supervised by init; watchdog follows camera.conf'

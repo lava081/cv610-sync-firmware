@@ -1,0 +1,25 @@
+{
+  "git": [
+    {
+      "directory": "mpp-sdk",
+      "url": "https://gitee.com/e-hi3516cv610/Hi3516CV610_SDK_V1.0.2.1_MPP_Sample.git",
+      "commit": "c31f40f5ef34aa188b9ae00bb52f3d7d9bd3d9d9",
+      "license_at_repository_root": "Apache-2.0"
+    },
+    {
+      "directory": "linux-cv610",
+      "url": "https://github.com/OpenIPC/linux.git",
+      "commit": "ba535e31a88eba1fca8907cd1735031d84fae688",
+      "optional": "kernel",
+      "license_at_repository_root": "GPL-2.0"
+    }
+  ],
+  "archives": [
+    {
+      "directory": "buildroot-2025.02.9",
+      "filename": "buildroot-2025.02.9.tar.xz",
+      "url": "https://buildroot.org/downloads/buildroot-2025.02.9.tar.xz",
+      "sha256": "7e83c4f2527041df69a214594c8301498a0a2db0f04ac82bf09dac120b71f02b"
+    }
+  ]
+}

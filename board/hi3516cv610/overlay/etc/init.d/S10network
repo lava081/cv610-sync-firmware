@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "$1" in stop) exit 0;; esac
+cfg=/data/config/camera.conf
+if ! camera_service --check-config -c "$cfg" >/dev/null 2>&1; then
+    cfg=/etc/camera/camera.conf
+fi
+interface=$(camera_ctl -c "$cfg" get interface) || exit 1
+address=$(camera_ctl -c "$cfg" get ip) || exit 1
+netmask=$(camera_ctl -c "$cfg" get netmask) || exit 1
+gateway=$(camera_ctl -c "$cfg" get gateway) || exit 1
+ifconfig lo 127.0.0.1 up
+ifconfig "$interface" "$address" netmask "$netmask" up || exit 1
+# Keep the board's original maintenance address reachable in the new rootfs.
+# This alias does not write factory files or replace the configured primary IP.
+if [ "$address" != 192.168.1.168 ]; then
+    ifconfig "${interface}:factory" 192.168.1.168 netmask 255.255.255.0 up || exit 1
+fi
+[ "$gateway" = 0.0.0.0 ] || route add default gw "$gateway" "$interface"
+hostname "$(camera_ctl -c "$cfg" get device_id)"

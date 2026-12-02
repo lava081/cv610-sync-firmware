@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+echo 'CV610 dev1 diagnostic evidence'
+uname -a
+cat /proc/cmdline /proc/mtd /proc/meminfo /proc/uptime
+cat /proc/modules
+camera_ctl status
+camera_ctl frame
+interface=$(camera_ctl -c /data/config/camera.conf get interface)
+ethtool "$interface"
+ethtool -T "$interface"
+ip -s link show "$interface"
+ls -l /sys/class/ptp /dev/ptp* /dev/watchdog* 2>/dev/null
+for path in /sys/class/mtd/mtd*; do
+    echo "$path"
+    for field in name size erasesize writesize oobsize; do cat "$path/$field" 2>/dev/null; done
+done
+zcat /proc/config.gz 2>/dev/null | sed -n '/PTP\|TIMESTAMP\|PREEMPT\|HIGH_RES_TIMERS\|WATCHDOG\|UBIFS\|JFFS2\|SQUASHFS/p'
+dmesg | tail -100
+logread | tail -100

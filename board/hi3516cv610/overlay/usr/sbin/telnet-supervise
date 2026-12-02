@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# -F lets BusyBox init supervise the Telnet listener. Authentication uses the
+# preserved private /etc/passwd and /etc/shadow, never a public default password.
+exec /usr/sbin/telnetd -F -p 23 -l /bin/login

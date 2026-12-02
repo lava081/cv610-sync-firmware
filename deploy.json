@@ -1,0 +1,12 @@
+{
+  "target": {
+    "factory_ip": "192.168.1.168",
+    "telnet_port": 23
+  },
+  "network": {
+    "interface": "eth0",
+    "ip": "192.168.50.21",
+    "netmask": "255.255.255.0",
+    "gateway": "0.0.0.0"
+  }
+}

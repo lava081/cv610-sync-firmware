@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "$1" in stop) exit 0;; esac
+# Runs under BusyBox init supervision; no simultaneous NTP servo.
+touch /run/camera/ptp.enabled

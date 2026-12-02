@@ -1,0 +1,31 @@
+/dts-v1/;
+/ {
+    description = "CV610 Linux kernel";
+    #address-cells = <1>;
+    images {
+        fdt-1 {
+            description = "CV610 BSP device tree";
+            data = /incbin/("arch/arm/boot/dts/hi3516cv610-demb.dtb");
+            type = "flat_dt";
+            arch = "arm";
+            compression = "none";
+            load = <0x40000000>;
+            hash-1 { algo = "sha256"; };
+        };
+        linux_kernel {
+            description = "Linux";
+            data = /incbin/("arch/arm/boot/zImage");
+            type = "kernel";
+            arch = "arm";
+            os = "linux";
+            compression = "none";
+            load = <0x40018000>;
+            entry = <0x40018000>;
+            hash-1 { algo = "sha256"; };
+        };
+    };
+    configurations {
+        default = "config-1";
+        config-1 { kernel = "linux_kernel"; fdt = "fdt-1"; loadables = "linux_kernel", "fdt-1"; };
+    };
+};
