@@ -1,0 +1,11 @@
+/backup.tar.gz
+/gcc-20250305-arm-v01c02-linux-musleabi/
+/gcc-20250305-arm-v01c02-linux-musleabi.tgz
+/rootfs/
+/RTSP/
+/third_party/
+/build/
+/artifacts/
+/md/
+__pycache__/
+*.pyc
