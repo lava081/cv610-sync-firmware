@@ -8,6 +8,7 @@
 #include "sample_comm.h"
 #include "ss_mpi_ae.h"
 #include "isp_exposure.h"
+#include "venc_snapshot.h"
 #include "ss_mpi_awb.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +27,7 @@ struct media {
     struct cam_config config;struct media_health health;
     uint64_t vi_pts[64],vi_mono[64],vi_count,last_encoded_pts,debug_deadline;
     int jpeg_created,jpeg_wait,raw_wait;
+    int jpeg_stage,jpeg_rc;unsigned jpeg_logs,jpeg_packs;
     ot_size native;
 };
 static int save_bytes(const char *path,const void *data,size_t n){
@@ -70,10 +72,16 @@ static void capture_observe(struct media *m){
         m->health.captured++;m->health.last_capture_ns=cam_now(CLOCK_MONOTONIC);flight_record(FR_VI_RELEASE,FR_ENTER,0);int released=ss_mpi_vi_release_chn_frame(0,0,&frame);flight_record(FR_VI_RELEASE,FR_EXIT,released);
     }
 }
+static void jpeg_progress(struct media *m,int stage,int rc){
+    if(m->jpeg_logs<8&&(m->jpeg_stage!=stage||m->jpeg_rc!=rc)){
+        fprintf(stderr,"MPP_SNAPSHOT stage=%d rc=0x%x packs=%u\n",stage,rc,m->jpeg_packs);m->jpeg_logs++;
+    }
+    m->jpeg_stage=stage;m->jpeg_rc=rc;
+}
 static void debug_poll(struct media *m){
     if((m->raw_wait||m->jpeg_wait)&&cam_now(CLOCK_MONOTONIC)>m->debug_deadline){
         if(m->raw_wait){m->health.raw_state=-ETIMEDOUT;m->raw_wait=0;ot_vi_frame_dump_attr off={0};ss_mpi_vi_set_pipe_frame_dump_attr(0,&off);}
-        if(m->jpeg_wait){m->health.snapshot_state=-ETIMEDOUT;ss_mpi_venc_stop_chn(1);ss_mpi_venc_destroy_chn(1);m->jpeg_wait=m->jpeg_created=0;}
+        if(m->jpeg_wait){fprintf(stderr,"E_MPP_SNAPSHOT timeout wait=%d stage=%d rc=0x%x packs=%u\n",m->jpeg_wait,m->jpeg_stage,m->jpeg_rc,m->jpeg_packs);m->health.snapshot_state=-ETIMEDOUT;ss_mpi_venc_stop_chn(1);ss_mpi_venc_destroy_chn(1);m->jpeg_wait=m->jpeg_created=0;}
     }
     if(m->raw_wait){
         ot_video_frame_info raw;if(!ss_mpi_vi_get_pipe_frame(0,&raw,0)){
@@ -86,14 +94,15 @@ static void debug_poll(struct media *m){
         }
     }
     if(m->jpeg_wait==1){
-        ot_video_frame_info frame;if(!ss_mpi_vpss_get_chn_frame(0,0,&frame,0)){
-            int rc=ss_mpi_venc_send_frame(1,&frame,0);ss_mpi_vpss_release_chn_frame(0,0,&frame);if(!rc)m->jpeg_wait=2;
+        ot_video_frame_info frame;int got=ss_mpi_vpss_get_chn_frame(0,0,&frame,0);jpeg_progress(m,1,got);if(!got){
+            if(m->jpeg_logs<8){fprintf(stderr,"MPP_SNAPSHOT input %ux%u pixel=%d compress=%d video=%d\n",frame.video_frame.width,frame.video_frame.height,frame.video_frame.pixel_format,frame.video_frame.compress_mode,frame.video_frame.video_format);m->jpeg_logs++;}
+            int rc=ss_mpi_venc_send_frame(1,&frame,0);jpeg_progress(m,2,rc);ss_mpi_vpss_release_chn_frame(0,0,&frame);if(!rc)m->jpeg_wait=2;
         }
     }
     if(m->jpeg_wait==2){
-        ot_venc_chn_status st={0};if(!ss_mpi_venc_query_status(1,&st)&&st.cur_packs&&st.cur_packs<=256){
+        ot_venc_chn_status st={0};int query=ss_mpi_venc_query_status(1,&st);m->jpeg_packs=st.cur_packs;jpeg_progress(m,3,query);if(!query&&st.cur_packs&&st.cur_packs<=256){
             ot_venc_pack packs[256];ot_venc_stream stream={.pack=packs,.pack_cnt=st.cur_packs};
-            if(!ss_mpi_venc_get_stream(1,&stream,0)){
+            int fetched=ss_mpi_venc_get_stream(1,&stream,0);jpeg_progress(m,4,fetched);if(!fetched){
                 size_t n=0;int rc=0;for(unsigned i=0;i<stream.pack_cnt;i++){ot_venc_pack *p=&packs[i];if(p->offset>p->len||p->len-p->offset>CAM_MAX_FRAME-n){rc=-EOVERFLOW;break;}memcpy(m->buffer+n,p->addr+p->offset,p->len-p->offset);n+=p->len-p->offset;}
                 if(!rc)rc=save_bytes("/tmp/camera/snapshot.jpg",m->buffer,n)?-EIO:2;
                 ss_mpi_venc_release_stream(1,&stream);ss_mpi_venc_stop_chn(1);ss_mpi_venc_destroy_chn(1);m->jpeg_created=m->jpeg_wait=0;m->health.snapshot_state=rc;
@@ -209,11 +218,11 @@ int media_command(struct media *m,const char *cmd){
     if(!strcmp(cmd,"idr"))return ss_mpi_venc_request_idr(0,TD_TRUE);
     if(!strcmp(cmd,"raw")){if(m->raw_wait)return -EBUSY;ot_vi_frame_dump_attr dump={.enable=TD_TRUE,.depth=1};int rc=ss_mpi_vi_set_pipe_frame_dump_attr(0,&dump);if(rc)return rc;m->raw_wait=1;m->health.raw_state=1;m->debug_deadline=cam_now(CLOCK_MONOTONIC)+3000000000ULL;return 0;}
     if(!strcmp(cmd,"snapshot")){
-        if(m->jpeg_created)return -EBUSY;ot_venc_chn_attr a={0};a.venc_attr.type=OT_PT_JPEG;a.venc_attr.pic_width=a.venc_attr.max_pic_width=m->config.width;a.venc_attr.pic_height=a.venc_attr.max_pic_height=m->config.height;a.venc_attr.buf_size=CAM_MAX_FRAME;a.venc_attr.is_by_frame=TD_TRUE;a.venc_attr.jpeg_attr.recv_mode=OT_VENC_PIC_RECV_SINGLE;
-        int rc=ss_mpi_venc_create_chn(1,&a);if(rc)return rc;m->jpeg_created=1;
+        if(m->jpeg_created)return -EBUSY;ot_venc_chn_attr a;camera_venc_snapshot_attr(&m->config,&a);
+        int rc=ss_mpi_venc_create_chn(1,&a);if(rc){fprintf(stderr,"E_MPP_SNAPSHOT create: 0x%x buffer=%u\n",rc,a.venc_attr.buf_size);return rc;}m->jpeg_created=1;
         ot_venc_jpeg_param param;if(!ss_mpi_venc_get_jpeg_param(1,&param)){param.qfactor=m->config.jpeg_quality;rc=ss_mpi_venc_set_jpeg_param(1,&param);}
-        ot_venc_start_param start={.recv_pic_num=1};if(!rc)rc=ss_mpi_venc_set_jpeg_enc_mode(1,OT_VENC_JPEG_ENC_SNAP);if(!rc)rc=ss_mpi_venc_start_chn(1,&start);
-        if(rc){ss_mpi_venc_destroy_chn(1);m->jpeg_created=0;return rc;}m->jpeg_wait=1;m->health.snapshot_state=1;m->debug_deadline=cam_now(CLOCK_MONOTONIC)+3000000000ULL;return 0;
+        ot_venc_start_param start={.recv_pic_num=1};if(!rc)rc=ss_mpi_venc_set_jpeg_enc_mode(1,camera_venc_snapshot_mode());if(!rc)rc=ss_mpi_venc_start_chn(1,&start);
+        if(rc){ss_mpi_venc_destroy_chn(1);m->jpeg_created=0;return rc;}m->jpeg_stage=m->jpeg_rc=0;m->jpeg_logs=m->jpeg_packs=0;m->jpeg_wait=1;m->health.snapshot_state=1;m->debug_deadline=cam_now(CLOCK_MONOTONIC)+3000000000ULL;return 0;
     }return -EINVAL;
 }
 void media_health(struct media *m,struct media_health *h){
