@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+::respawn:/sbin/rescue-telnet
+::respawn:/sbin/rescue-watchdog
+::respawn:/sbin/real-root-supervise
+::ctrlaltdel:/bin/reboot
+::shutdown:/bin/sync
+::shutdown:/bin/umount -a -r

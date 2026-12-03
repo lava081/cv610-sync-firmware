@@ -14,7 +14,7 @@ make rt-media-experimental
 
 驱动来源是 [OpenIPC/openhisilicon](https://github.com/OpenIPC/openhisilicon/tree/9a71ac607d7f05d5486057887c3082a4b3c3fbfc)，固定提交 `9a71ac607d7f05d5486057887c3082a4b3c3fbfc`。CV6xx 路径包含 OSAL/MMZ/MIPI 等源码及厂家提供的媒体核心 `.o`，不是完整开源的 MPP 实现。厂商核心的版本字符串为 `HI3516CV610_MPP_V1.0.2.0 B051 Release`。锁容器使用 OSAL 指针封装，Linux 锁实体在源码层分配和重编；兼容补丁使 OSAL 通过公共 `linux/spinlock.h` 选择 RT 锁定义。
 
-脚本重编全部封装并验证实际模块具有 `5.10.221-rt113` 和 `preempt_rt` ABI 标记。它额外以真实内核导出表执行不带 `-w` 的严格 modpost，检查未解析符号和 GPL-only 导出限制。默认产物位于忽略目录 `artifacts/cam-0.1.0-dev2/rt-drivers/`，含媒体模块、`modules.dep`、逐模块 SHA256/ABI/许可标签、闭包日志及私有输入归档。输入归档只用于本地可复现研究。
+脚本重编全部封装并验证实际模块具有 `5.10.221-rt113` 和 `preempt_rt` ABI 标记。它额外以真实内核导出表执行不带 `-w` 的严格 modpost，检查未解析符号和 GPL-only 导出限制。默认产物位于忽略目录 `artifacts/cam-0.1.0-dev3/rt-drivers/`，含媒体模块、`modules.dep`、逐模块 SHA256/ABI/许可标签、闭包日志及私有输入归档。输入归档只用于本地可复现研究。
 
 这些检查不能证明闭源核心没有中断关闭、锁时序或其他内联假设，也不能代替运行验证。实验模块不会自动加入默认固件。
 

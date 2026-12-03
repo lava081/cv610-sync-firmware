@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Keep application settings on their existing writable backing filesystem.
+# A read-only backing can only offer an explicitly marked RAM fallback.
+set -eu
+data=${1:-/data}
+defaults=${2:-/etc/camera}
+runtime=${3:-/run/camera}
+case "$data:$defaults:$runtime" in /*:/*:/*) ;; *) echo 'E_CONFIG_STORAGE: absolute paths required' >&2; exit 1;; esac
+mkdir -p "$runtime"
+mkdir -p "$data" 2>/dev/null || {
+    echo 'E_CONFIG_STORAGE: /data mountpoint unavailable' >&2
+    exit 1
+}
+resolved=$(readlink -f "$data/config" 2>/dev/null || readlink -f "$data")
+# Find the longest matching mountpoint: /data may belong to the writable root
+# UBIFS itself, to a separately mounted volume, or to an ancestor mount.
+backing=$(awk -v path="$resolved" '
+    ($2=="/" || path==$2 || index(path,$2 "/")==1) && length($2)>=best {
+        best=length($2); type=$3; opts=$4
+    }
+    END {print type,opts}' /proc/mounts)
+set -- $backing
+kind=${1:-unknown}
+options=${2:-ro}
+writable=0
+if mkdir -p "$data/config" 2>/dev/null; then
+    probe=$(mktemp "$data/config/.camera-storage-probe.XXXXXX" 2>/dev/null) && {
+        rm -f "$probe"
+        writable=1
+    }
+fi
+persistent=0
+case "$kind" in
+    ubifs|jffs2|ext2|ext3|ext4|f2fs|btrfs|xfs)
+        case ",$options," in *,rw,*) [ "$writable" = 0 ] || persistent=1;; esac
+        ;;
+esac
+if [ "$writable" = 0 ]; then
+    # Preserve readable user settings before covering a read-only mountpoint.
+    # This fallback never changes the files on the underlying filesystem.
+    seed="$runtime/config-readonly-seed"
+    mkdir -p "$seed"
+    for name in camera.conf deploy.json; do
+        if [ -f "$data/config/$name" ]; then
+            cp "$data/config/$name" "$seed/$name"
+        fi
+    done
+    mount -t tmpfs -o mode=0755,size=2m tmpfs "$data" || {
+        echo 'E_CONFIG_STORAGE: read-only settings and RAM fallback unavailable' >&2
+        exit 1
+    }
+    mkdir -p "$data/config"
+    for name in camera.conf deploy.json; do
+        [ ! -f "$seed/$name" ] || cp "$seed/$name" "$data/config/$name"
+    done
+    kind=tmpfs
+fi
+mkdir -p "$data/config" "$data/version" "$data/calibration"
+for name in camera.conf deploy.json; do
+    destination="$data/config/$name"
+    # Keep existing files and even broken symlinks for deliberate repair;
+    # defaults must never overwrite a pre-existing application configuration.
+    if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+        temporary=$(mktemp "$data/config/.$name.XXXXXX")
+        if ! cp "$defaults/$name" "$temporary" || ! mv -f "$temporary" "$destination"; then
+            rm -f "$temporary"
+            echo "E_CONFIG_STORAGE: cannot initialize $name" >&2
+            exit 1
+        fi
+    fi
+done
+if [ "$persistent" = 1 ]; then
+    sync
+    printf 'persistent\npath=%s/config\nfilesystem=%s\n' "$data" "$kind" > "$runtime/config-storage"
+    echo "I_CONFIG_PERSISTENT: $data/config uses writable $kind storage"
+else
+    printf 'volatile\npath=%s/config\nfilesystem=%s\n' "$data" "$kind" > "$runtime/config-storage"
+    echo "W_CONFIG_VOLATILE: $data/config is not verified persistent storage; edits may be lost on reboot" >&2
+fi

@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export HOME=/root TERM=linux
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run/rescue /tmp /newroot
+mount -t devpts devpts /dev/pts
+chmod 0700 /run/rescue
+: > /run/rescue/active
+# Keep PID 1 in the independent initramfs. BusyBox init supplies signal handling,
+# child reaping and orderly shutdown; real UBIFS init runs as supported linuxrc.
+exec /bin/busybox init

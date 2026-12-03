@@ -11,7 +11,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev2'
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev3'
 CAPACITY = 128 * 1024 * 1024
 
 
@@ -49,10 +49,22 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
     names = {m.name.lstrip('./') for m in archive}
     assert 'usr/bin/camera_service-sim' not in names
     assert 'usr/sbin/telnet-supervise' in names
+    assert 'data/config' in names
+    assert archive.getmember('./usr/sbin/camera-config-init').mode & 0o111
     assert 'usr/sbin/ptp4l' in names and 'usr/sbin/phc2sys' not in names
     for name in ['passwd', 'shadow', 'group']:
         member = archive.extractfile('./etc/' + name)
-        assert member.read() == (ROOT / 'rootfs/etc' / name).read_bytes()
+        data = member.read()
+        provenance = manifest['factory_preservation']
+        inventory = json.load(archive.extractfile('.' + provenance['inventory']))
+        source = next(row for row in inventory['inventory'] if row['path'] == 'etc/' + name)
+        assert hashlib.sha256(data).hexdigest() == source['sha256']
+        preserved = archive.extractfile('.' + provenance['snapshot'] + '/files/etc/' + name).read()
+        assert preserved == data
+    for rel in manifest['factory_preservation']['runtime_paths']:
+        data = archive.extractfile('./' + rel).read()
+        source = next(row for row in inventory['inventory'] if row['path'] == rel)
+        assert hashlib.sha256(data).hexdigest() == source['sha256']
     deploy = json.load(archive.extractfile('./etc/camera/deploy.json'))
     assert deploy['network']['ip'] == json.loads((ROOT / 'deploy.json').read_text())['network']['ip']
 for row in (OUT / 'SHA256SUMS').read_text().splitlines():

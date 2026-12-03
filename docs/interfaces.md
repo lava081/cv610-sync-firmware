@@ -63,6 +63,8 @@ camera_ctl -c ./camera.conf set bitrate_kbps 6000
 
 JSON 修改后通过 `configure-runtime.sh` 应用到地址别名和应用配置。编码参数变更后重启应用。Rootfs 启动时读取 `/data/config/deploy.json`；不存在时才从默认模板复制，已有配置不会被模板覆盖。
 
+可写 UBIFS/JFFS2 根文件系统中的 `/data/config` 直接用于持久化，不要求另建数据卷；配置也可保存在已核验并挂载的可写持久 `/data` 卷上。启动时保留已有配置，模板仅补充缺失文件。只读或无法写入的文件系统会保留可读取的配置后使用 RAM 回退，并报告 `W_CONFIG_VOLATILE`；此时修改不能保证跨设备重启保留。`/run/camera/config-storage` 的首行为 `persistent` 或 `volatile`，可用于核对当前存储模式。
+
 `capture.mode` 支持 `synchronized`（固定 UTC 帧时刻、软件 PTP）、`external`（GPIO 周期脉冲作为同步参考，连续采集软件锁相）和 `free_running`。采集参考和 `trigger_edge` 的切换仅在下次启动服务时生效；`reload` 返回需要重启时，执行 `restart` 或重新运行 `board-run.sh`。服务通过 `--deploy PATH` 在每次启动时重新读取 JSON，修改该文件无需编译或重新打包；省略 `--deploy` 可继续使用单独的 camera.conf。
 
 UTC 同步和 GPIO 外参考模式会选择固定手动曝光，`capture.exposure_us` 设置各机共同的曝光时长；曝光加 500 微秒须小于当前 `1000000/fps` 微秒周期。省略 `capture` 的旧 JSON 保留 camera.conf 中的采集模式及曝光设置，省略 `trigger_edge` 保留默认或已保存的边沿设置。GPIO 外参考只使用现有 J10 PIN4（GPIO1_4）和 PIN5（GND），周期脉冲由内核 GPIO 边沿时间戳提供参考，控制器调整 SC4336P 帧周期来锁相。Sensor 始终连续采集，单个脉冲不是单次曝光命令；无参考或失去参考时默认阻断不合格的视频输出。该模式不依赖 PTP 锁定，具体接线及 3.3V 输入要求见 [GPIO 外参考接口](external-trigger.md)。

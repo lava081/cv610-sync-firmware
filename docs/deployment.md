@@ -7,10 +7,10 @@
 python3 scripts/telnet-deploy.py --config deploy.json probe
 
 # 经同一 Telnet 连接传输应用，SHA256 校验后解压到 RAM
-python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev2/camera-app.tar.gz
+python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev3/camera-app.tar.gz
 
 # 指定已存在的持久化挂载目录，将应用安装到其中的 camera/releases/
-python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev2/camera-app.tar.gz --destination /VERIFIED_MOUNT
+python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev3/camera-app.tar.gz --destination /VERIFIED_MOUNT
 ```
 
 密码优先从本地 `CAM_TELNET_PASSWORD` 环境变量读取；未设置时，工具可以读取私有原厂输入中的登录线索。密码不打印、不提交。原厂输入缺失时需要通过环境变量提供。
@@ -18,6 +18,8 @@ python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0
 应用安装不改写原厂网络文件、账号、U-Boot 或根分区。配置应用脚本在已有主地址之外添加 `interface:cam` 地址别名，保留原地址。已存在的同名版本目录不会覆盖；安装前检查剩余空间。
 
 新 Rootfs 以配置中的部署地址启动，同时保留 `192.168.1.168/24` 维护别名。非法部署 JSON 保留上次有效配置；应用配置无法读取时，网络启动回退到默认配置，以便通过 Telnet 修复。
+
+Rootfs 上的有效部署文件为 `/data/config/deploy.json`。可写 UBIFS/JFFS2 根上的 `/data/config` 会直接持久保存配置，无需额外数据分区；启动模板只补充缺失文件。也可在核验后通过 fstab 挂载独立的可写持久 `/data`。只读或无法写入的存储使用保留可读配置的 RAM 回退，并报告 `W_CONFIG_VOLATILE`，此时修改不能保证设备重启后保留；可通过 `/run/camera/config-storage` 核对存储状态。
 
 修改已部署目录中的 JSON 后运行：
 
@@ -57,7 +59,7 @@ python3 scripts/package-firmware.py --geometry-from build/board/target.json --ub
 
 ```sh
 # 默认只核对目标、几何、容量、挂载状态和 SHA256
-python3 scripts/telnet-deploy.py --config deploy.json flash-rootfs artifacts/cam-0.1.0-dev2/rootfs.ubifs --volume /dev/ubiN_M
+python3 scripts/telnet-deploy.py --config deploy.json flash-rootfs artifacts/cam-0.1.0-dev3/rootfs.ubifs --volume /dev/ubiN_M
 # 确认具体目标后，添加 --write 执行卷更新
 ```
 
@@ -66,3 +68,30 @@ N、M 必须替换为只读探测得到的实际设备号。主机端在上传�
 legal-info 中的对应源码和许可证保存在主机，不写入 Flash，也不放入上板应用包；Flash 容量检查针对实际镜像及卷预算。
 
 公开源码归档应由干净 Git 提交生成；`rootfs/`、工具链、`third_party/`、`md/`、`build/` 和 `artifacts/` 均不是公开仓库内容。固件中的外部库、模块和账号数据需分别按其用途与授权管理。
+
+
+### 原厂私有数据保全输入
+
+完整刷写候选可从已在主机验证完整性的实机备份目录迁移原厂私有数据：
+
+```sh
+python3 scripts/package-firmware.py \
+  --factory-root /private/complete-factory-root \
+  --factory-backup-record /private/full-backup-manifest.json \
+  --kernel-dir build/kernel-board \
+  --geometry-from build/board/target.json --ubi-device ubi0
+```
+
+`--factory-root` 默认为外部 `rootfs/`；`--kernel-dir` 默认为 `build/kernel-built`，上面的显式目录用于经过目标板设备树核对的内核。备份证明文件可选，打包器核算其实际 SHA256；该哈希本身不代替事先验证备份完整性。
+
+所有原厂 `/etc` 普通文件和小于等于 1 MiB 的 `/root` 文本（含原厂脚本、版本），以及各目录中的配置格式和可识别标定数据，保存到 `/data/factory/<来源清单SHA256>/files/`，目录权限 0700、文件权限 0600。符号链接和特殊节点仅在清单中记录，避免执行或越出快照目录。`inventory.json` 记录完整输入文件清单及 SHA256、原模式、链接目标、已迁移和未迁移项；大型媒体、模型和可执行样例仍保留在主机备份中，不占用目标 Flash。配置格式包括 cfg/conf/ini/json/xml/yaml/yml；其他必要调参文件须显式指定。
+
+账号 passwd/shadow/group 原样进入运行路径，要求原厂 root 为 UID 0 且 shell 为 `/bin/sh`，不符合时拒绝打包而不改写密码或账户。原厂 init、inittab、nologin、securetty 和网络启动逻辑仅留存于私有快照，不覆盖项目启动树。`/etc/ws73/`、`/etc/wireless/` 普通文件和 `/root` 配置格式文件保留原路径；其他必要的 ISP/Sensor 调参文件可以重复使用 `--factory-runtime-path root/相对文件名` 指定，此路径也支持大于 1 MiB 的二进制调参文件，不接受脚本、启动树或越界路径。每个必需厂商内核模块必须与已验证原始输入的 SHA256 一致，否则拒绝打包。
+
+以上文件、清单、账号和制品都属于私有输入或私有输出，不应加入公开 Git 仓库。镜像容量检查仍对包含快照后的最终文件系统生效。
+
+### 救援看门狗交接
+
+带早期救援环境的内核由救援进程先持有并喂硬件看门狗，应用通过 root 专用 Unix socket `/proc/1/root/run/rescue/watchdog.sock` 请求交接。救援明确释放后，应用必须真实打开设备、设置超时、启用并完成首次喂狗，才会报告 `watchdog_active=true`；占用或 ioctl 失败不会被当成成功。`watchdog=1` 交接失败终止服务，`watchdog=2` 记录未启用状态；模拟后端不操作硬件看门狗。
+
+应用健康运行后独立喂狗，异常退出不请求救援代喂，保留硬件超时复位语义。正常退出明确关闭并交还救援；无法确认交接时保留或重启硬件倒计时。原厂驱动通过启停 ioctl 交接，不依赖未证实的 magic-close 写入。人工救援的 hold 标记阻止 supervisor 再启应用，解除 hold 后才恢复启动；该策略的主机和 ARM 测试不能替代实机复位验收。

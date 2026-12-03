@@ -14,11 +14,12 @@ import shutil
 import subprocess
 import tarfile
 from flash_geometry import CAPACITY_LIMIT, load_geometry
+from factory_preserve import preserve
 from kernel_abi import factory_module_abi, kernel_image_identity, validate_factory_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev2'
+VERSION = '0.1.0-dev3'
 
 
 def sha(path):
@@ -56,18 +57,23 @@ def main():
     parser.add_argument('--volume-mib', type=int, default=16, help='UBI logical volume template only; not a partition claim')
     parser.add_argument('--geometry-from', type=Path, help='MTD/UBI JSON produced by telnet-deploy.py probe')
     parser.add_argument('--ubi-device', help='select ubiN when a probe contains several UBI devices')
+    parser.add_argument('--factory-root', type=Path, default=ROOT / 'rootfs', help='private extracted complete factory rootfs; never committed')
+    parser.add_argument('--factory-backup-record', type=Path, help='host full-backup file or inventory: its actual SHA256 is recorded')
+    parser.add_argument('--factory-runtime-path', action='append', default=[], help='additional relative factory tuning/calibration file needed at its original runtime path')
+    parser.add_argument('--kernel-dir', type=Path, default=ROOT / 'build/kernel-built', help='validated normal kernel build directory')
     args = parser.parse_args()
     module_abi = factory_module_abi(ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
-    kernel = ROOT / 'build/kernel-built/uImage'
+    kernel_dir = args.kernel_dir.resolve()
+    kernel = kernel_dir / 'uImage'
     kernel_identity = None
     if kernel.is_file():
         kernel_identity = kernel_image_identity(kernel)
         validate_factory_modules(kernel_identity, ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
-        release_file = ROOT / 'build/kernel-built/kernel-release'
+        release_file = kernel_dir / 'kernel-release'
         if not release_file.is_file() or release_file.read_text().strip() != kernel_identity['kernel_release']:
             raise SystemExit('kernel-release metadata does not match the actual FIT kernel')
-        abi_file = ROOT / 'build/kernel-built/module-vermagic'
-        identity_file = ROOT / 'build/kernel-built/kernel-identity.json'
+        abi_file = kernel_dir / 'module-vermagic'
+        identity_file = kernel_dir / 'kernel-identity.json'
         if not abi_file.is_file() or abi_file.read_text().strip() != kernel_identity['module_vermagic']:
             raise SystemExit('module-vermagic metadata does not match the actual FIT kernel')
         if not identity_file.is_file() or json.loads(identity_file.read_text()) != kernel_identity:
@@ -134,12 +140,15 @@ def main():
     for program in ['camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe']:
         copy(ROOT / 'build/arm' / program, stage / 'usr/bin' / program, 0o755)
         run(ROOT / 'gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-strip', stage / 'usr/bin' / program)
-    # Preserve private account data verbatim. Never synthesize/reset a password.
-    for name in ['passwd', 'shadow', 'group']:
-        source = ROOT / 'rootfs/etc' / name
-        if not source.is_file():
-            raise SystemExit(f'private factory account input missing: {source}')
-        copy(source, stage / 'etc' / name, 0o600 if name == 'shadow' else 0o644)
+    # Factory services never replace the controlled startup tree. Preserve their
+    # files privately, while migrating only accounts and selected runtime data.
+    module_names = [name for name in (ROOT / 'board/hi3516cv610/modules.list').read_text().splitlines()
+                    if name and not name.startswith('#')]
+    try:
+        factory_preservation = preserve(args.factory_root, stage, ROOT / 'rootfs/komod', module_names,
+                                        args.factory_backup_record, args.factory_runtime_path)
+    except (ValueError, OSError) as error:
+        raise SystemExit('factory preservation: ' + str(error))
     # Keep exact original kernel modules and loader as private inputs. Do not
     # relabel them as open source or change their vermagic to force a match.
     for name in (ROOT / 'board/hi3516cv610/modules.list').read_text().splitlines():
@@ -155,9 +164,11 @@ def main():
     for applet in ['telnetd', 'login', 'sha256sum', 'mount', 'pivot_root', 'base64', 'ntpd', 'timeout',
                    'awk', 'sed', 'cut', 'wc', 'tail', 'logger', 'syslogd', 'klogd', 'ifconfig', 'route',
                    'hostname', 'du', 'df', 'cp', 'mv', 'sync', 'stty', 'pidof', 'tar', 'zcat', 'logread',
-                   'od', 'dd', 'tr', 'cat']:
+                   'od', 'dd', 'tr', 'cat', 'mktemp', 'readlink', 'rm']:
         if applet not in busybox:
             raise SystemExit(f'required BusyBox applet missing: {applet}')
+    # Exercise the preserved root login shell against this exact staged loader.
+    run('qemu-arm', '-L', stage, stage / 'bin/sh', '-c', 'exit 0')
     for p in stage.rglob('*'):
         if not p.is_symlink():
             os.utime(p, (EPOCH, EPOCH))
@@ -206,10 +217,10 @@ def main():
         if minimum_ubi_partition_bytes + kernel.stat().st_size + 1024 * 1024 > flash_bytes:
             raise SystemExit('root volume + reference kernel + 1 MiB boot reserve exceed flash capacity')
         copy(kernel, out / 'kernel-reference.uImage')
-        copy(ROOT / 'build/kernel-built/.config', out / 'kernel-reference.config')
-        copy(ROOT / 'build/kernel-built/kernel-release', out / 'kernel-reference.release')
-        copy(ROOT / 'build/kernel-built/module-vermagic', out / 'kernel-reference.module-vermagic')
-        run('dtc', '-I', 'dtb', '-O', 'dts', '-o', out / 'kernel-reference.dts', ROOT / 'build/kernel-built/arch/arm/boot/dts/hi3516cv610-demb.dtb')
+        copy(kernel_dir / '.config', out / 'kernel-reference.config')
+        copy(kernel_dir / 'kernel-release', out / 'kernel-reference.release')
+        copy(kernel_dir / 'module-vermagic', out / 'kernel-reference.module-vermagic')
+        run('dtc', '-I', 'dtb', '-O', 'dts', '-o', out / 'kernel-reference.dts', kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb')
     if (ROOT / 'build/system/legal-info').is_dir():
         shutil.copytree(ROOT / 'build/system/legal-info', out / 'legal-info', dirs_exist_ok=True)
         copy(ROOT / 'third_party/buildroot-2025.02.9.tar.xz', out / 'legal-info/buildroot-2025.02.9.tar.xz')
@@ -218,10 +229,52 @@ def main():
             with (out / 'legal-info/kernel-source.tar.gz').open('wb') as archive_file:
                 subprocess.run(['git', '-C', str(ROOT / 'third_party/linux-cv610'), 'archive', '--format=tar.gz', 'HEAD'], stdout=archive_file, check=True)
             shutil.copytree(ROOT / 'board/hi3516cv610/patches/linux', out / 'legal-info/kernel-patches', dirs_exist_ok=True)
-            copy(ROOT / 'build/kernel-built/kernel-patches.SHA256SUMS', out / 'legal-info/kernel-patches.SHA256SUMS')
+            copy(kernel_dir / 'kernel-patches.SHA256SUMS', out / 'legal-info/kernel-patches.SHA256SUMS')
+    rescue_config = ROOT / 'build/rescue-busybox/effective.config'
+    if rescue_config.is_file():
+        rescue_legal = out / 'legal-info/rescue-busybox'
+        rescue_inputs = {
+            'effective.config': rescue_config,
+            'build-rescue-busybox.sh': ROOT / 'scripts/build-rescue-busybox.sh',
+            'rescue_busybox.fragment': ROOT / 'configs/rescue_busybox.fragment',
+            'busybox-1.37.0.tar.bz2': ROOT / 'third_party/buildroot-2025.02.9/dl/busybox/busybox-1.37.0.tar.bz2',
+        }
+        for name, source in rescue_inputs.items():
+            if not source.is_file():
+                raise SystemExit('rescue BusyBox corresponding-source input missing: ' + str(source))
+            copy(source, rescue_legal / name, 0o600)
+        for name in ['receipt.json', 'applets.txt']:
+            source = ROOT / 'build/rescue-busybox' / name
+            if source.is_file():
+                copy(source, rescue_legal / name, 0o600)
+        if (ROOT / 'scripts/telnet-ram-rescue.py').is_file():
+            copy(ROOT / 'scripts/telnet-ram-rescue.py', out / 'legal-info/ram-rescue/telnet-ram-rescue.py', 0o600)
+        if (ROOT / 'build/ram-rescue/receipt.json').is_file():
+            copy(ROOT / 'build/ram-rescue/receipt.json', out / 'ram-rescue-receipt.json', 0o600)
+        (rescue_legal / 'sources.json').write_text(json.dumps({
+            'version': '1.37.0', 'license_file': 'busybox-1.37.0.tar.bz2:busybox-1.37.0/LICENSE',
+            'inputs': {name: {'sha256': sha(source), 'size': source.stat().st_size}
+                       for name, source in rescue_inputs.items()}
+        }, indent=2) + '\n')
+    early_identity = kernel_dir / 'initramfs-identity.json'
+    if early_identity.is_file():
+        copy(early_identity, out / 'initramfs-identity.json', 0o600)
+        early_verification = kernel_dir / 'initramfs-fit-verification.json'
+        if early_verification.is_file():
+            copy(early_verification, out / 'initramfs-fit-verification.json', 0o600)
+        copy(ROOT / 'scripts/build-early-initramfs.py', out / 'legal-info/early-initramfs/build-early-initramfs.py', 0o600)
+        shutil.copytree(ROOT / 'board/hi3516cv610/rescue', out / 'legal-info/early-initramfs/rescue', dirs_exist_ok=True)
     copy(ROOT / 'third_party/mpp-sdk/LICENSE', out / 'license-evidence/SDK-repository-LICENSE')
     if (ROOT / 'build/reports/elf-evidence.json').is_file():
         copy(ROOT / 'build/reports/elf-evidence.json', out / 'elf-evidence.json')
+    board_identity = kernel_dir / 'board-fit-identity.json'
+    if board_identity.is_file():
+        board_record = json.loads(board_identity.read_text())
+        factory_dtb = kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
+        if board_record.get('dtb_sha256') != sha(factory_dtb):
+            raise SystemExit('board FIT identity does not match the packaged factory DTB')
+        copy(board_identity, out / 'board-fit-identity.json', 0o600)
+        copy(factory_dtb, out / 'factory-board.dtb', 0o600)
     source_files = subprocess.check_output(['git', 'ls-files'], cwd=ROOT, text=True).splitlines()
     manifest = {'version': VERSION, 'kind': 'PRIVATE_BOARD_BRINGUP_CANDIDATE',
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
@@ -239,10 +292,13 @@ def main():
                                         'whole_flash_layout_check': 'PENDING_REAL_BOARD_PROFILE'},
                 'kernel_image_included': kernel.is_file(), 'bootloader_image_included': False,
                 'module_kernel_abi': module_abi,
+                'factory_preservation': factory_preservation,
                 'sdk_dependency': json.loads((ROOT / 'configs/dependencies.lock.json').read_text())['git'][0],
                 'source_sha256': {p: sha(ROOT / p) for p in source_files if (ROOT / p).is_file()},
                 'artifacts': {p.name: {'sha256': sha(p), 'size': p.stat().st_size}
                               for p in out.iterdir() if p.is_file() and p.name not in ['manifest.json', 'SHA256SUMS']}}
+    if board_identity.is_file():
+        manifest['board_fit_identity'] = json.loads(board_identity.read_text())
     manifest['kernel_variants'] = {}
     if kernel.is_file():
         manifest['kernel_variants']['normal'] = {

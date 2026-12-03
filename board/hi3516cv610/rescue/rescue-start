@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/bin:/sbin
+if ! awk '$2=="/proc"{found=1} END{exit !found}' /proc/mounts; then
+    mount -t proc proc /proc
+fi
+if ! awk '$2=="/sys"{found=1} END{exit !found}' /proc/mounts; then
+    mount -t sysfs sysfs /sys
+fi
+mkdir -p /dev/pts /run /tmp /images /oldroot /system /root
+# Live takeover supplies independent bind mounts before pivot_root. Do not
+# replace a working /dev/pts instance beneath already authenticated sessions.
+if ! awk '$2=="/dev"{found=1} END{exit !found}' /proc/mounts; then
+    mount -t devtmpfs devtmpfs /dev
+fi
+if ! awk '$2=="/dev/pts"{found=1} END{exit !found}' /proc/mounts; then
+    mount -t devpts devpts /dev/pts
+fi
+ifconfig lo 127.0.0.1 up
+ifconfig eth0 192.168.1.168 netmask 255.255.255.0 up
+printf 'RAM rescue init ready\n' > /run/rescue-ready

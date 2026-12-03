@@ -7,7 +7,7 @@ project=$PWD
 work="$project/build/rt-media"
 source_root="${RT_MEDIA_SOURCE:-$work/openhisilicon}"
 kernel_root="${RT_KERNEL_ROOT:-$work/kernel}"
-output="${RT_MEDIA_OUTPUT:-$project/artifacts/cam-0.1.0-dev2/rt-drivers}"
+output="${RT_MEDIA_OUTPUT:-$project/artifacts/cam-0.1.0-dev3/rt-drivers}"
 pin=9a71ac607d7f05d5486057887c3082a4b3c3fbfc
 export ARCH=arm LOCALVERSION= KBUILD_BUILD_VERSION=1
 export CROSS_COMPILE="${CROSS_COMPILE:-$project/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-}"

@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+# Never use telnetd -l /bin/sh: every connection passes through /bin/login.
+# Separate port 2323 remains available when the real root's port 23 is faulty.
+while :; do
+    ifconfig lo 127.0.0.1 up
+    ifconfig eth0 up
+    if ! ifconfig -a | grep -q 'inet addr:192.168.1.168 '; then
+        ifconfig eth0:rescue 192.168.1.168 netmask 255.255.255.0 up
+    fi
+    /bin/busybox telnetd -F -b 192.168.1.168 -p 2323 -l /bin/login &
+    listener=$!
+    while kill -0 "$listener" 2>/dev/null; do
+        sleep 2
+        # A partial real-root network startup must not strand the maintenance IP.
+        if ! ifconfig -a | grep -q 'inet addr:192.168.1.168 '; then
+            ifconfig eth0:rescue 192.168.1.168 netmask 255.255.255.0 up
+        fi
+    done
+    wait "$listener"
+    sleep 1
+done

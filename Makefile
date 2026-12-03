@@ -8,7 +8,7 @@ WARN := -Wall -Wextra -Wformat=2 -Wshadow -Wno-misleading-indentation
 COMMON_FLAGS := -std=c11 -O2 -g $(WARN) -Werror -Iinclude -D_FORTIFY_SOURCE=2 -fstack-protector-strong
 ARM_FLAGS := -mcpu=cortex-a7 -mfloat-abi=softfp -mfpu=neon-vfpv4 -mthumb -DUSER_BIT_32 -DKERNEL_BIT_32 -Dhi3516cv610
 LDFLAGS := -Wl,-z,relro,-z,now,-z,noexecstack
-CORE := src/config.c src/deploy_config.c src/timestamp.c src/clock_check.c src/frame_sync.c src/gpio_reference.c src/rtp.c src/rtsp.c
+CORE := src/config.c src/deploy_config.c src/timestamp.c src/clock_check.c src/frame_sync.c src/gpio_reference.c src/watchdog_handoff.c src/rtp.c src/rtsp.c
 PROJECT_HEADERS := $(wildcard include/*.h)
 SDK_COMMON := sample_comm_sys sample_comm_isp sample_comm_vi sample_comm_vpss
 SDK_OBJECTS := $(addprefix build/sdk/,$(addsuffix .o,$(SDK_COMMON)))
@@ -60,8 +60,15 @@ build/host/rtsp_gate_server: src/rtsp.c src/rtp.c tests/rtsp_gate_server.c inclu
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/arm/rtsp_gate_server: src/rtsp.c src/rtp.c tests/rtsp_gate_server.c include/camera.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
-test: host build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check build/host/rtsp_gate_server build/arm/rtsp_gate_server
+build/host/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h | build/host
+	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -Wl,--wrap=ioctl -o $@
+build/arm/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h | build/arm
+	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -Wl,--wrap=ioctl -o $@
+test: host build/host/test_watchdog_handoff build/arm/test_watchdog_handoff build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check build/host/rtsp_gate_server build/arm/rtsp_gate_server
 	build/host/test_core
+	build/host/test_watchdog_handoff
+	qemu-arm -L rootfs build/arm/test_watchdog_handoff
+	python3 tests/test_rescue_watchdog.py
 	build/host/test_frame_sync
 	build/host/test_capture_config
 	build/host/test_gpio_reference
@@ -71,6 +78,9 @@ test: host build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test
 	qemu-arm -L rootfs build/arm/test_gpio_reference
 	qemu-arm -L rootfs build/arm/test_clock_check
 	python3 tests/test_flash_geometry.py
+	python3 tests/test_factory_preserve.py
+	python3 tests/config_persistence.py
+	python3 tests/supervisor_hold.py
 	python3 tests/integration.py
 	python3 tests/capture_integration.py
 	python3 tests/frame_sync_integration.py

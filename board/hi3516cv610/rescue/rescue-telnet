@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/bin:/sbin
+port=${1:?port required}
+case "$port" in 23|2323) ;; *) exit 2;; esac
+exec /bin/busybox telnetd -F -p "$port" -l /bin/login

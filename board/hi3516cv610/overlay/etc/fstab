@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Add /data only after identifying the existing UBI data volume on the board.
+# /data normally persists as a directory on a writable UBIFS/JFFS2 root.
+# Add a separate /data only after identifying an existing data volume.
 # Example syntax (volume name is intentionally not assumed):
 # ubiX:VERIFIED_DATA_VOLUME /data ubifs defaults,noatime 0 0

@@ -3,6 +3,7 @@
 #include "camera.h"
 #include "clock_check.h"
 #include "gpio_reference.h"
+#include "watchdog_handoff.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -224,10 +225,17 @@ int main(int argc,char **argv){
     struct media *media=media_open(&c,fixture);if(!media){fprintf(stderr,"E_MEDIA_INIT\n");rtsp_close(r);close(ctl);unlink(sock);close(lock);return 1;}
     struct external_reference reference;
     if(reference_open(&reference,&c,fixture)){perror("E_GPIO_REFERENCE");media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);return 1;}
-    int wd=-1;if(c.watchdog&&strcmp(media_name(),"MOCK_TEST_ONLY")){wd=open("/dev/watchdog",O_WRONLY|O_CLOEXEC);if(wd<0&&c.watchdog==1){perror("E_WATCHDOG_OPEN");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);return 1;}if(wd>=0){int timeout=15;if(ioctl(wd,WDIOC_SETTIMEOUT,&timeout))perror("W_WATCHDOG_TIMEOUT");}}
+    struct watchdog_session watchdog={.fd=-1,.control=-1};
+    if(c.watchdog&&strcmp(media_name(),"MOCK_TEST_ONLY")){
+        if(watchdog_acquire(&watchdog,"/dev/watchdog","/proc/1/root/run/rescue/watchdog.sock",&watchdog_system_io)){
+            perror(c.watchdog==1?"E_WATCHDOG_ACQUIRE":"W_WATCHDOG_INACTIVE");
+            if(c.watchdog==1){reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);return 1;}
+        }
+    }
+    int wd=watchdog.fd;
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
     struct frame_servo servo;frame_servo_init(&servo,&c);int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
-    if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)close(wd);return 1;}
+    if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)watchdog_finish(&watchdog,0);return 1;}
     uint64_t started=cam_now(CLOCK_MONOTONIC),last=started,period=0,hash_changed=started;unsigned errors=0;int rc=0;uint32_t last_hash=0;int content_warning=0;
     struct clock_sample previous_wall={0},wall={0};
     fprintf(stderr,"camera_service "CAM_VERSION" backend=%s rtsp=/live port=%u\n",media_name(),c.rtsp_port);
@@ -324,11 +332,11 @@ int main(int argc,char **argv){
         if(refresh){
             frame_servo_clock(&servo,phase_clock);
             char json[2048];status(json,sizeof json,&c,&timeline,&clock,r,started,last,errors,wd,&meta,media,&servo,&reference);serve_control(ctl,json,&meta,&c,boot,&ring,media,config,deploy,r);period=now;
-            if(wd>=0&&now-last<1000000000ULL&&timeline.seq)ioctl(wd,WDIOC_KEEPALIVE,0);
+            if(wd>=0&&now-last<1000000000ULL&&timeline.seq&&watchdog_feed(&watchdog)){perror("E_WATCHDOG_KEEPALIVE");rc=1;break;}
             if(now-last>(uint64_t)c.freeze_timeout_ms*1000000){fprintf(stderr,"E_VIDEO_FREEZE no encoded frames; restarting pipeline\n");rc=1;break;}
         }
         struct timespec delay={0,1000000};nanosleep(&delay,NULL);
     }
     reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);
-    if(wd>=0){if(!rc){int disable=WDIOS_DISABLECARD;ioctl(wd,WDIOC_SETOPTIONS,&disable);ssize_t ignored=write(wd,"V",1);(void)ignored;}close(wd);}return rc;
+    if(wd>=0&&watchdog_finish(&watchdog,!rc)){perror("E_WATCHDOG_RELEASE");rc=1;}return rc;
 }

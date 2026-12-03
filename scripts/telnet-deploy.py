@@ -124,6 +124,22 @@ def factory_password():
     raise SystemExit('Set CAM_TELNET_PASSWORD in the local environment')
 
 
+def upload_bytes(t, payload, destination):
+    """Bound target shell memory and canonical PTY line lengths."""
+    target = shlex.quote(destination)
+    t.run(': > ' + target)
+    t.run('stty -echo')
+    try:
+        for start in range(0, len(payload), 49152):
+            token = '__CAM_EOF_' + uuid.uuid4().hex
+            encoded = base64.encodebytes(payload[start:start + 49152]).decode()
+            t.run('base64 -d >> ' + target + " <<'" + token + "'\n" + encoded + token, timeout=60)
+    finally:
+        t.run('stty echo')
+    if t.run('sha256sum ' + target).split()[0] != hashlib.sha256(payload).hexdigest():
+        raise RuntimeError('uploaded file SHA256 mismatch')
+
+
 def probe(t, args):
     commands = {
         'kernel': 'uname -a; cat /proc/cmdline',
@@ -171,14 +187,7 @@ def deploy(t, args):
     t.run('set -e; mkdir -p '+dest+"; if awk '$2==\""+dest+"\" {found=1} END{exit !found}' /proc/mounts; then "
           "awk '$2==\""+dest+"\" && $3==\"tmpfs\" {found=1} END{exit !found}' /proc/mounts; "
           'else mount -t tmpfs -o size=28m,mode=0700 tmpfs '+dest+'; fi; command -v base64; command -v sha256sum')
-    # Canonical Telnet terminals impose line length bounds, so use 76-byte lines.
-    encoded = base64.encodebytes(data).decode()
-    token = '__CAM_EOF_' + uuid.uuid4().hex
-    t.run('stty -echo')
-    try:
-        t.run("base64 -d > " + dest + "/app.tar.gz <<'" + token + "'\n" + encoded + token, timeout=300)
-    finally:
-        t.run('stty echo')
+    upload_bytes(t, data, dest + '/app.tar.gz')
     remote_sha = t.run('sha256sum ' + dest + '/app.tar.gz').split()[0]
     if remote_sha != local_sha:
         raise RuntimeError('uploaded image SHA256 mismatch; nothing installed')
@@ -191,7 +200,7 @@ def deploy(t, args):
     if args.destination:
         if not re.fullmatch(r'/[A-Za-z0-9/_.-]+', args.destination):
             raise SystemExit('invalid persistent destination')
-        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev2')
+        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev3')
         print(result)
 
 
@@ -222,13 +231,7 @@ def flash_rootfs(t, args):
     t.run('mkdir -p '+dest+"; awk '$2==\""+dest+"\" && $3==\"tmpfs\" {found=1} END{exit !found}' /proc/mounts || mount -t tmpfs -o size=20m,mode=0700 tmpfs "+dest)
     t.run('command -v base64; command -v sha256sum; command -v ubiupdatevol')
     for name, payload in [('rootfs.ubifs', data), ('flash.sh', (ROOT / 'scripts/telnet-flash-rootfs.sh').read_bytes())]:
-        token = '__CAM_EOF_' + uuid.uuid4().hex
-        encoded = base64.encodebytes(payload).decode()
-        t.run('stty -echo')
-        try:
-            t.run("base64 -d > "+dest+'/'+name+" <<'"+token+"'\n"+encoded+token, timeout=300)
-        finally:
-            t.run('stty echo')
+        upload_bytes(t, payload, dest + '/' + name)
     expected = hashlib.sha256(data).hexdigest()
     command = 'sh '+dest+'/flash.sh '+dest+'/rootfs.ubifs '+shlex.quote(args.volume)+' '+expected
     # First obtain the concrete checked target/capacity/hash. --write only runs

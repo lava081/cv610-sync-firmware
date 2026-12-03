@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+# ubi.mtd=3 remains supplied by the unchanged factory boot environment.
+# The built-in UBI driver normally attaches it before /init. Never format it.
+while [ ! -e /dev/ubi0_0 ]; do
+    echo 'RESCUE: waiting for existing UBI volume; authenticated Telnet is on 2323'
+    sleep 5
+done
+if ! mount -t ubifs -o rw ubi0:ubifs /newroot; then
+    echo 'RESCUE: UBIFS mount failed; root remains available on 2323'
+    while :; do sleep 60; done
+fi
+# Check the real loader and the supported non-PID1 init applet before launch.
+# No bind over the rescue /run, /dev or /etc is made here.
+if ! chroot /newroot /bin/busybox --list | grep -qx linuxrc; then
+    echo 'RESCUE: real-root init/loader unavailable; leaving UBIFS mounted for repair'
+    while :; do sleep 60; done
+fi
+: > /run/rescue/real-root-starting
+chroot /newroot /bin/busybox linuxrc
+result=$?
+echo "RESCUE: real-root init exited ($result); refusing duplicate automatic init launch"
+: > /run/rescue/real-root-failed
+# Root processes may still exist after their init exits. Do not start duplicate
+# camera supervisors or silently take the application watchdog away from it.
+while :; do sleep 60; done

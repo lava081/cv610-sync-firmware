@@ -1,0 +1,59 @@
+From: lava081 <lava081@163.com>
+Subject: [PATCH] mtd: fmc100: identify Dosilicon DS35Q1GB-IB
+
+Add the 3.3V 1Gbit DS35Q1GB-IB (JEDEC e5:f1), with 2KiB
+pages, 128-byte spare area and 128KiB erase blocks. It uses the
+same generic feature/QE operations as DS35Q1GA-IB. Keep the
+existing GA, Winbond and other JEDEC entries unchanged.
+
+The on-die ECC is disabled by the existing FMC initialization;
+the controller continues to select its BCH configuration from
+the actual page/OOB geometry. Do not apply an on-die ECC OOB
+layout to this controller-managed path.
+
+Geometry and QE are corroborated by the Linux MTD submission:
+https://lists.infradead.org/pipermail/linux-mtd/2026-May/113617.html
+and the manufacturer's DS35Q1GB product listing:
+https://www.dosilicon.com/SPI-NAND-Flash.html
+
+Co-developed-by: codex
+License: GPL-2.0-only
+---
+--- a/drivers/mtd/nand/fmc100/fmc_spi_nand_ids.c
++++ b/drivers/mtd/nand/fmc100/fmc_spi_nand_ids.c
+@@ -984,6 +984,35 @@
+ 		.erasesize = _128K,
+ 		.pagesize  = _2K,
+ 		.oobsize   = 64,
++		.badblock_pos = BBP_FIRST_PAGE,
++		.read      = {
++			&read_std(1, INFINITE, 24),
++			&read_fast(1, INFINITE, 104),
++			&read_dual(1, INFINITE, 104),
++			&read_quad(1, INFINITE, 104),
++			0
++		},
++		.write     = {
++			&write_std(0, 256, 80),
++			&write_quad(0, 256, 104),
++			0
++		},
++		.erase     = {
++			&erase_sector_128k(0, _128K, 104),
++			0
++		},
++		.driver    = &spi_driver_general,
++	},
++
++	/* Dosilicon 3.3V DS35Q1GB-IB 1Gbit */
++	{
++		.name      = "DS35Q1GB-IB",
++		.id        = {0xe5, 0xf1},
++		.id_len    = 2,
++		.chipsize  = _128M,
++		.erasesize = _128K,
++		.pagesize  = _2K,
++		.oobsize   = 128,
+ 		.badblock_pos = BBP_FIRST_PAGE,
+ 		.read      = {
+ 			&read_std(1, INFINITE, 24),

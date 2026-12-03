@@ -23,4 +23,12 @@ done
 if [ ! -e /dev/watchdog ] && [ -f /komod/ot_wdt.ko ]; then
     insmod /komod/ot_wdt.ko nodeamon=1 default_margin=60 || logger -t camera 'W_WATCHDOG_DRIVER: hardware watchdog not loaded'
 fi
+if [ -e /proc/1/root/run/rescue/active ]; then
+    # Module insertion starts the factory timer. Confirm the independent
+    # ioctl feeder owns it before allowing the app to request a real lease.
+    /proc/1/root/sbin/rescue-watchdog --socket /proc/1/root/run/rescue/watchdog.sock --wait-rescue || {
+        logger -t camera 'E_RESCUE_WATCHDOG: no confirmed independent feeder'
+        exit 1
+    }
+fi
 touch /run/camera/media.ready

@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+export PATH=/bin:/sbin
+[ -f /etc/camera-rescue-mode ] && [ -r /run/rescue-ready ] || exit 1
+[ "$(awk '$2=="/"{print $3}' /proc/mounts)" = tmpfs ] || { echo 'current root is not RAM' >&2; exit 1; }
+for path in /oldroot/dev/pts /oldroot/dev /oldroot/sys /oldroot/proc /oldroot/run; do
+    if awk -v path="$path" '$2==path{found=1} END{exit !found}' /proc/mounts; then
+        umount "$path"
+    fi
+done
+umount /oldroot
+if awk '$3=="ubifs"{found=1} END{exit !found}' /proc/mounts; then
+    echo 'a UBIFS mount remains; do not update its volume' >&2
+    exit 1
+fi
+printf 'Original root unmounted; RAM Telnet is independent\n' > /run/oldroot-unmounted
+cat /run/oldroot-unmounted

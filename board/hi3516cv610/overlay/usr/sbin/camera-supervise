@@ -3,6 +3,7 @@
 trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
 delay=1
 while :; do
+    if [ -e /proc/1/root/run/rescue/hold ]; then sleep 1; continue; fi
     if [ ! -e /run/camera/camera.enabled ] || [ ! -e /run/camera/media.ready ] || [ ! -d /sys/module/ot_venc ]; then
         sleep 5
         continue
@@ -11,8 +12,15 @@ while :; do
     camera_service -c /data/config/camera.conf --deploy /data/config/deploy.json >> /tmp/log/camera.log 2>&1 &
     child=$!
     misses=0
+    held=0
     while kill -0 "$child" 2>/dev/null; do
         sleep 2
+        if [ -e /proc/1/root/run/rescue/hold ]; then
+            held=1
+            kill "$child" 2>/dev/null
+            wait "$child" 2>/dev/null
+            break
+        fi
         if timeout 3 camera_ctl status > /dev/null 2>&1; then misses=0; else misses=$((misses+1)); fi
         if [ "$misses" -ge 3 ]; then
             logger -t camera 'E_SERVICE_UNRESPONSIVE; terminating blocked application'
@@ -27,6 +35,7 @@ while :; do
         fi
     done
     wait "$child"
+    [ "$held" -eq 0 ] || continue
     logger -t camera "E_SERVICE_EXIT; restart in ${delay}s"
     # Bound RAM log files. The service uses stderr only; no raw recording.
     if [ "$(wc -c < /tmp/log/camera.log)" -gt 262144 ]; then

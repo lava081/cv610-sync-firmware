@@ -1,0 +1,6 @@
+# RAM maintenance init. Factory account files are supplied privately.
+::sysinit:/sbin/rescue-start
+::respawn:/sbin/rescue-telnet 23
+::respawn:/sbin/rescue-telnet 2323
+::shutdown:/bin/sync
+console::restart:/sbin/init

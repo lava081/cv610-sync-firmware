@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Execute the RAM BusyBox outside chroot so pivot_root can replace the old /.
+set -eu
+export PATH=/bin:/sbin
+newroot=${1:?new RAM mount required}
+case "$newroot" in /run/cam-live-rescue) ;; *) echo 'unexpected RAM root' >&2; exit 2;; esac
+[ -f "$newroot/etc/camera-rescue-mode" ] || exit 1
+[ -x "$newroot/sbin/init" ] || exit 1
+if pidof camera_service >/dev/null; then
+    echo 'stop the camera service gracefully before RAM takeover' >&2
+    exit 1
+fi
+cd "$newroot"
+pivot_root . oldroot
+cd /
+# Reload the RAM-only inittab before re-executing init. The kernel is not
+# rebooted. Old userspace connections are terminated by BusyBox init; the new
+# static init respawns authenticated maintenance Telnet on both known ports.
+kill -HUP 1
+sleep 2
+kill -QUIT 1
+sleep 10
+echo 'init did not complete RAM re-exec' >&2
+exit 1
