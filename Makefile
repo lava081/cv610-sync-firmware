@@ -79,6 +79,8 @@ test: host build/host/test_watchdog_handoff build/arm/test_watchdog_handoff buil
 	qemu-arm -L rootfs build/arm/test_clock_check
 	python3 tests/test_flash_geometry.py
 	python3 tests/test_factory_preserve.py
+	python3 tests/test_rt_variant.py
+	python3 tests/test_kernel_board.py
 	python3 tests/config_persistence.py
 	python3 tests/supervisor_hold.py
 	python3 tests/integration.py

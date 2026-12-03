@@ -20,6 +20,7 @@ def crc(data):
 
 
 manifest = json.loads((OUT / 'manifest.json').read_text())
+variant = manifest.get('variant', 'normal')
 for name in ['rootfs.ubi', 'rootfs.ubifs', 'rootfs.nand.jffs2', 'kernel-reference.uImage']:
     assert 0 < (OUT / name).stat().st_size <= CAPACITY, name
 assert manifest['flash_capacity_check']['minimum_ubi_partition_bytes'] <= CAPACITY
@@ -65,10 +66,33 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
         data = archive.extractfile('./' + rel).read()
         source = next(row for row in inventory['inventory'] if row['path'] == rel)
         assert hashlib.sha256(data).hexdigest() == source['sha256']
+    if variant == 'rt':
+        assert archive.extractfile('./etc/camera/VARIANT').read() == b'rt\n'
+        assert not any(name == 'komod' or name.startswith('komod/') for name in names)
+        rt = manifest['rt_media']
+        staged = json.load(archive.extractfile('./etc/camera/rt-media.identity.json'))
+        assert len(staged['modules']) == rt['module_count'] == 42
+        assert staged['kernel']['module_vermagic'] == manifest['module_kernel_abi']
+        active = {name for name in names if name.startswith('komod-rt/') and name.endswith('.ko')}
+        assert len(active) == 42
+        for record in rt['modules']:
+            payload = archive.extractfile('./komod-rt/' + record['file']).read()
+            assert hashlib.sha256(payload).hexdigest() == record['sha256']
+            assert b'vermagic=' + manifest['module_kernel_abi'].encode() + b' ' in payload or b'vermagic=' + manifest['module_kernel_abi'].encode() + b'\0' in payload
+        assert len(staged['load_order']) == 26
+        assert manifest['kernel_variants']['rt']['preempt_model'] == 'PREEMPT_RT'
+        assert manifest['normal_rollback']['hardware_validation'] == 'NOT_ASSERTED_BY_PACKAGER'
+        assert manifest['hardware_validation'] == 'NOT_ASSERTED_BY_PACKAGER'
+        assert manifest['distribution'].startswith('PRIVATE_RT_CANDIDATE')
+        assert 'CONFIG_PREEMPT_RT=y' in (OUT / 'kernel-reference.config').read_text().splitlines()
+        assert (OUT / 'rt-drivers/upstream-inputs-private.tar.gz').is_file()
+        assert (OUT / 'legal-info/kernel-rt-patches').is_dir()
+    else:
+        assert not any(name.startswith('komod-rt/') for name in names)
     deploy = json.load(archive.extractfile('./etc/camera/deploy.json'))
     assert deploy['network']['ip'] == json.loads((ROOT / 'deploy.json').read_text())['network']['ip']
 for row in (OUT / 'SHA256SUMS').read_text().splitlines():
     expected, name = row.split('  ', 1)
     assert hashlib.sha256((OUT / name).read_bytes()).hexdigest() == expected, name
 subprocess.run(['dumpimage', '-l', str(OUT / 'kernel-reference.uImage')], check=True, stdout=subprocess.DEVNULL)
-print('PASS firmware: capacity, UBI EC/VID geometry and CRC, UBIFS superblock CRC, account preservation, Telnet/PTP payload, SHA256 and kernel FIT')
+print('PASS firmware (' + variant + '): capacity, UBI EC/VID geometry and CRC, UBIFS superblock CRC, account preservation, Telnet/PTP payload, SHA256 and kernel FIT')

@@ -4,12 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 variant=normal
 early_initramfs=
-case "${1:-}" in
-    '') [ "$#" -eq 0 ] || exit 2 ;;
-    --rt) [ "$#" -eq 1 ] || exit 2; variant=rt ;;
-    --early-initramfs) [ "$#" -eq 2 ] || exit 2; early_initramfs=$(realpath "$2"); test -f "$early_initramfs" ;;
-    *) echo 'Usage: build-kernel.sh [--rt | --early-initramfs FILE.cpio]' >&2; exit 2 ;;
-esac
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --rt) [ "$variant" = normal ] || exit 2; variant=rt; shift ;;
+        --early-initramfs) [ "$#" -ge 2 ] && [ -z "$early_initramfs" ] || exit 2; early_initramfs=$(realpath "$2"); test -f "$early_initramfs"; shift 2 ;;
+        *) echo 'Usage: build-kernel.sh [--rt] [--early-initramfs FILE.cpio]' >&2; exit 2 ;;
+    esac
+done
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export ARCH=arm
 export CROSS_COMPILE="${CROSS_COMPILE:-$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-}"
@@ -22,7 +23,10 @@ export KBUILD_BUILD_VERSION=1
 source_dir="$PWD/third_party/linux-cv610"
 output_dir="$PWD/build/kernel-built"
 [ "$variant" != rt ] || output_dir="$PWD/build/kernel-rt"
-[ -z "$early_initramfs" ] || output_dir="$PWD/build/kernel-early"
+if [ -n "$early_initramfs" ]; then
+    output_dir="$PWD/build/kernel-early"
+    [ "$variant" != rt ] || output_dir="$PWD/build/kernel-rt-early"
+fi
 mkdir -p build
 # Both variants use the BSP's in-tree generated-header convention.
 exec 9>build/kernel-build.lock
@@ -87,6 +91,8 @@ if [ -n "$early_initramfs" ]; then
     chmod 600 "$output_dir/initramfs.cpio"
 fi
 cp "$source_dir/vmlinux" "$source_dir/System.map" "$output_dir/"
+cp "$source_dir/vmlinux.symvers" "$output_dir/vmlinux.symvers"
+cp "$source_dir/vmlinux.symvers" "$output_dir/Module.symvers"
 cp "$source_dir/arch/arm/boot/zImage" "$output_dir/arch/arm/boot/"
 cp "$source_dir/arch/arm/boot/dts/hi3516cv610-demb.dtb" "$output_dir/arch/arm/boot/dts/"
 cp board/hi3516cv610/kernel.its "$output_dir/kernel.its"

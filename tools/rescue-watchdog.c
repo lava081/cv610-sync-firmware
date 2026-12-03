@@ -29,12 +29,15 @@ static uint64_t millis(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t)
 #ifdef RESCUE_WATCHDOG_TEST
 static void trace(const char *s){const char *p=getenv("RESCUE_TEST_TRACE");if(p){FILE *f=fopen(p,"a");if(f){fprintf(f,"%s\n",s);fclose(f);}}}
 static int wd_open(void){trace("OPEN");const char *path=getenv("RESCUE_TEST_DEVICE");if(!path)path="/dev/null";int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);if(fd>=0&&flock(fd,LOCK_EX|LOCK_NB)){close(fd);return -1;}return fd;}
-static int wd_control(int fd,unsigned long op,void *arg){(void)fd;static int status=1;
+static int wd_control(int fd,unsigned long op,void *arg){(void)fd;static int status=1,disabled=0,status_fault=0;
  const char *s=op==WDIOC_KEEPALIVE?"FEED":op==WDIOC_SETTIMEOUT?"TIMEOUT":op==WDIOC_GETTIMEOUT?"GETTIMEOUT":op==WDIOC_GETSTATUS?"GETSTATUS":*(int *)arg==WDIOS_DISABLECARD?"DISABLE":"ENABLE";
- trace(s);const char *fail=getenv("RESCUE_TEST_FAIL");if(fail&&!strcmp(s,fail)){errno=EIO;return -1;}
+ trace(s);
+ if(op==WDIOC_GETSTATUS&&status==1&&disabled&&!status_fault&&getenv("RESCUE_TEST_DISABLE_STATUS_FAIL")){status_fault=1;errno=EIO;return -1;}
+ if(op==WDIOC_SETOPTIONS&&*(int *)arg==WDIOS_ENABLECARD&&disabled&&getenv("RESCUE_TEST_REARM_FAIL")){errno=EIO;return -1;}
+ const char *fail=getenv("RESCUE_TEST_FAIL");if(fail&&!strcmp(s,fail)){errno=EIO;return -1;}
  if(op==WDIOC_GETSTATUS)*(int *)arg=status;
  if(op==WDIOC_GETTIMEOUT)*(int *)arg=60;
- if(op==WDIOC_SETOPTIONS)status=*(int *)arg==WDIOS_DISABLECARD?1:2;
+ if(op==WDIOC_SETOPTIONS){status=*(int *)arg==WDIOS_DISABLECARD?1:2;if(status==1)disabled=1;}
  return 0;}
 #else
 static int wd_open(void){return open("/dev/watchdog",O_RDWR|O_CLOEXEC);}
@@ -43,10 +46,11 @@ static int wd_control(int fd,unsigned long op,void *arg){return ioctl(fd,op,arg)
 static int exists(const char *p){return access(p,F_OK)==0;}
 static int marker(const char *p){int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);if(fd<0)return -1;return close(fd);}
 static int send_text(int fd,const char *s){return send(fd,s,strlen(s),MSG_NOSIGNAL)==(ssize_t)strlen(s)?0:-1;}
-static int acquire(void){int fd=wd_open();if(fd<0)return -1;int timeout=60,enable=WDIOS_ENABLECARD;
- int observed=0;
- if(wd_control(fd,WDIOC_SETTIMEOUT,&timeout)||wd_control(fd,WDIOC_GETTIMEOUT,&observed)||observed!=60||wd_control(fd,WDIOC_SETOPTIONS,&enable)||wd_control(fd,WDIOC_KEEPALIVE,NULL)||wd_control(fd,WDIOC_GETSTATUS,&observed)||observed!=2){
-  int disable=WDIOS_DISABLECARD;wd_control(fd,WDIOC_SETOPTIONS,&disable);close(fd);return -1;}
+static int configure_fd(int fd){int timeout=60,enable=WDIOS_ENABLECARD,observed=0;
+ return wd_control(fd,WDIOC_SETTIMEOUT,&timeout)||wd_control(fd,WDIOC_GETTIMEOUT,&observed)||observed!=60||wd_control(fd,WDIOC_SETOPTIONS,&enable)||wd_control(fd,WDIOC_KEEPALIVE,NULL)||wd_control(fd,WDIOC_GETSTATUS,&observed)||observed!=2?-1:0;
+}
+static int acquire(void){int fd=wd_open();if(fd<0)return -1;
+ if(configure_fd(fd)){int disable=WDIOS_DISABLECARD;wd_control(fd,WDIOC_SETOPTIONS,&disable);close(fd);return -1;}
  return fd;
 }
 static int disable_close(int *fd){int disable=WDIOS_DISABLECARD;if(*fd<0)return -1;
@@ -93,7 +97,7 @@ int main(int argc,char **argv){const char *command=NULL;int wait_rescue=0;
   if(state==RECOVER&&owner_pid>0&&!kill_sent&&now>=kill_deadline){kill(owner_pid,SIGKILL);kill_sent=1;}
   if((state==WAIT||state==RECOVER)&&now>=next_open){watchdog=acquire();next_open=now+250;
    if(watchdog>=0){state=RESCUE;owner=-1;owner_pid=0;unlink(owned_path);next_feed=now+5000;}}
-  if(state==RESCUE&&watchdog>=0&&now>=next_feed){if(wd_control(watchdog,WDIOC_KEEPALIVE,NULL)){perror("rescue watchdog feed");disable_close(&watchdog);state=WAIT;}next_feed=now+5000;}
+  if(state==RESCUE&&watchdog>=0&&now>=next_feed){if(wd_control(watchdog,WDIOC_KEEPALIVE,NULL)){perror("rescue watchdog feed");disable_close(&watchdog);if(watchdog>=0){close(watchdog);watchdog=-1;}state=WAIT;}next_feed=now+5000;}
   struct pollfd p[MAX_CLIENTS+1];p[0]=(struct pollfd){listener,POLLIN,0};for(int i=0;i<MAX_CLIENTS;i++)p[i+1]=(struct pollfd){c[i].fd,POLLIN,0};
   int polled=poll(p,MAX_CLIENTS+1,100);if(polled<0){if(errno==EINTR)continue;break;}
   if(p[0].revents&POLLIN){int fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(fd>=0){struct ucred cred;socklen_t len=sizeof cred;
@@ -107,7 +111,13 @@ int main(int argc,char **argv){const char *command=NULL;int wait_rescue=0;
    if(!strcmp(b,"STATUS")){send_text(c[i].fd,state==RESCUE?"RESCUE":state==APP?"APP":state==APP_LOST?"APP_LOST":state==HANDOFF?"HANDOFF":"WAIT");}
    else if(!strcmp(b,"TAKE")){
     if(exists(hold_path)){send_text(c[i].fd,"HELD");continue;}
-    if(state!=RESCUE||disable_close(&watchdog)){send_text(c[i].fd,"UNAVAILABLE");continue;}
+    if(state!=RESCUE){send_text(c[i].fd,"UNAVAILABLE");continue;}
+    if(disable_close(&watchdog)){
+     /* DISABLE may have succeeded even if its status read failed. Feeding alone
+      * cannot restart stopped hardware; re-arm and verify before claiming it. */
+     if(watchdog<0||configure_fd(watchdog)){if(watchdog>=0)close(watchdog);watchdog=-1;state=WAIT;}
+     send_text(c[i].fd,"UNAVAILABLE");continue;
+    }
     state=HANDOFF;owner=i;owner_pid=c[i].pid;deadline=millis()+5000;send_text(c[i].fd,"READY");
    }else if(!strcmp(b,"ACQUIRED")&&owner==i&&state==HANDOFF){
     state=APP;marker(owned_path);send_text(c[i].fd,"OK");
@@ -125,5 +135,5 @@ int main(int argc,char **argv){const char *command=NULL;int wait_rescue=0;
    else send_text(c[i].fd,"DENIED");
   }
  }
- if(watchdog>=0)disable_close(&watchdog);close(listener);unlink(socket_path);return 0;
+ if(watchdog>=0){disable_close(&watchdog);if(watchdog>=0)close(watchdog);}close(listener);unlink(socket_path);return 0;
 }

@@ -16,3 +16,55 @@ PREEMPT_RT 通过使更多 IRQ 和内核路径可抢占，能够为降低负载�
 对比应在相同硬件、负载、采集配置和调度参数下进行，分别记录调度探针、GPIO事件延迟和多机曝光时差。`camera_latency` 可以输出调度延迟分布，例如 `camera_latency -n 100000 -i 1000 -p 50`；它不是曝光时差测量工具。选择最终内核应同时检查视频连续性、CPU/内存开销及最大延迟。
 
 内核与 RT 补丁按 GPL-2.0 提供。对外提供镜像时应同时提供固定基线源码、全部已应用补丁、有效配置及构建脚本；主机侧源码归档不写入 Flash。[上游 rt113 补丁](https://cdn.kernel.org/pub/linux/kernel/projects/rt/5.10/older/patch-5.10.221-rt113.patch.xz)
+
+## 同时内嵌认证维护环境与板级设备树
+
+RT 可以使用与普通内核相同的维护架构和私有账户输入，但每个变体必须记录其实际 CPIO 和配置身份，不能用普通内核的记录替代。构建示例：
+
+```sh
+bash scripts/build-rescue-busybox.sh
+python3 scripts/build-early-initramfs.py \
+  --accounts-dir /absolute/private-backup/rootfs/etc \
+  --output-dir build/early-initramfs-rt
+bash scripts/build-kernel.sh --rt \
+  --early-initramfs build/early-initramfs-rt/initramfs.cpio
+```
+
+输出为独立的 `build/kernel-rt-early/`。外置模块需要仍保留已应用 RT 补丁的完整源码和生成头；内核构建脚本退出后会恢复共享源码的补丁，因此不能仅把该共享目录视为匹配的模块编译树。可建立独立源码工作树，并使用内核输出中的有效配置：
+
+```sh
+# 新工作树只需建立一次；输入基线由内核构建回执固定。
+git -C third_party/linux-cv610 worktree add --detach \
+  "$PWD/build/rt-media-kernel" "$(cat build/kernel-rt-early/kernel-base-commit)"
+for patch in "$PWD"/board/hi3516cv610/patches/linux/*.patch \
+             "$PWD"/board/hi3516cv610/patches/linux-rt/*.patch; do
+  git -C build/rt-media-kernel apply "$patch"
+done
+cp build/kernel-rt-early/.config build/rt-media-kernel/.config
+RT_KERNEL_ROOT="$PWD/build/rt-media-kernel" \
+RT_MEDIA_OUTPUT="$PWD/artifacts/rt-board-candidate/rt-drivers" \
+  bash scripts/build-rt-media.sh
+python3 scripts/repack-board-kernel.py \
+  --factory-fit /absolute/private-backup/factory-kernel.bin \
+  --kernel-dir build/kernel-rt-early \
+  --rt-drivers artifacts/rt-board-candidate/rt-drivers \
+  --output-dir build/kernel-rt-board
+```
+
+`--rt-drivers` 是显式启用 RT 重封装的校验输入。它要求实际模块的 SHA256 和完整 vermagic 匹配，并核对模块构建使用的配置、vmlinux、内核导出表及严格 modpost 记录；还会从实际 ELF 重新检查强符号闭包。只有版本号相同不足以通过验证。普通重封装继续校验原厂模块，不能自动接受 RT 套件。
+
+板级设备树、私有认证 CPIO、内核配置和补丁摘要随各自制品保存。部署时还需要与模块内部名称、参数和可用组件一致的独立 RT Rootfs 加载器，不能把 `open_*` 与原厂 `ot_*` 混装，也不能把普通模块补进 RT 套件。维护协议走明确的 ioctl 启用、禁用和状态确认，不依赖不同版本 watchdog 的 write/magic-close 广告。设备上的运行验证必须先完成普通内核，再单独验证 RT 变体；尺寸与坏块预算对每个实际 FIT 重新核对。
+
+构造完整的独立 RT Rootfs/内核制品时，应使用匹配套件和已保留的普通制品作为恢复输入：
+
+```sh
+python3 scripts/package-firmware.py --variant rt \
+  --kernel-dir build/kernel-rt-board \
+  --rt-media-dir artifacts/rt-board-candidate/rt-drivers \
+  --normal-artifacts artifacts/cam-0.1.0-dev3 \
+  --factory-root /absolute/private-backup/rootfs \
+  --factory-backup-record /absolute/private-backup/rootfs.tar.gz \
+  --geometry-from /absolute/private-backup/mtd-ubi-probe.json --ubi-device ubi0
+```
+
+几何探测必须来自将要刷写的设备，不能仅按 Flash 商品型号选择 OOB/ECC。RT 输出使用独立目录，不覆盖普通制品；备份输入、早期维护环境和完整刷写步骤见[部署说明](deployment.md)与[板级内核说明](kernel-board.md)。这些构建命令不执行设备刷写。

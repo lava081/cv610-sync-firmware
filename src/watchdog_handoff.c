@@ -81,7 +81,13 @@ int watchdog_feed(struct watchdog_session *session){return session->io->feed(ses
 int watchdog_finish(struct watchdog_session *session,int clean){
     int result=0,saved=0;
     if(session->fd>=0){
-        if(clean&&session->io->disable(session->fd)){result=-1;saved=errno;clean=0;}
+        if(clean&&session->io->disable(session->fd)){
+            result=-1;saved=errno;clean=0;
+            /* DISABLE may have worked before its status read failed. Re-arm
+             * explicitly before an unexpected close; a ping alone is not proof. */
+            if(session->io->configure(session->fd))
+                fprintf(stderr,"E_WATCHDOG_REARM_FAILED: no verified hardware protection\n");
+        }
         if(session->io->close_fd(session->fd)&&!result){result=-1;saved=errno;clean=0;}
         session->fd=-1;
     }

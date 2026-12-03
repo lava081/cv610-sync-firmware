@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+case "${1:-start}" in stop) exit 0;; esac
+rm -f /run/camera/media.ready
+os_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+[ "$os_kb" -le 40960 ] && [ "$os_kb" -ge 24576 ] || {
+    logger -t camera 'E_MMZ_LAYOUT: expected factory 40 MiB OS reservation'; exit 1;
+}
+sensor=$(camera_ctl -c /data/config/camera.conf get sensor)
+load-camera-media "$sensor" > /tmp/log/media-load.log 2>&1 || {
+    logger -t camera 'E_RT_MEDIA: exact RT module initialization failed'; exit 1;
+}
+camera-media-ready || exit 1
+if [ -e /proc/1/root/run/rescue/active ]; then
+    /proc/1/root/sbin/rescue-watchdog --socket /proc/1/root/run/rescue/watchdog.sock --wait-rescue || {
+        logger -t camera 'E_RESCUE_WATCHDOG: no confirmed independent feeder'; exit 1;
+    }
+fi
+touch /run/camera/media.ready

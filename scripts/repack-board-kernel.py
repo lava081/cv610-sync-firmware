@@ -8,12 +8,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
-from kernel_abi import kernel_image_identity, validate_factory_modules
+from kernel_abi import kernel_image_identity, validate_factory_modules, module_vermagic
 
 
 def run(*args):
@@ -64,6 +65,44 @@ def replace_appended_dtb(zimage, dtb):
             'sha256': sha(dtb), 'zimage_code_sha256': hashlib.sha256(data[:extent]).hexdigest()}
 
 
+def validate_rt_drivers(source, identity, drivers):
+    """Require actual matching RT objects, kernel inputs and strong-symbol closure."""
+    if identity['kernel_release'] != '5.10.221-rt113':
+        raise ValueError('RT driver mode requires the pinned RT kernel release')
+    metadata = json.loads((drivers / 'identity.json').read_text())
+    checks = {'kernel_config_sha256': source / '.config', 'kernel_vmlinux_sha256': source / 'vmlinux',
+              'kernel_exports_sha256': source / 'vmlinux.symvers'}
+    for field, path in checks.items():
+        if metadata.get(field) != sha(path):
+            raise ValueError('RT driver inputs do not match the actual kernel: ' + field)
+    if metadata.get('kernel_release') != identity['kernel_release'] or not metadata.get('strict_modpost'):
+        raise ValueError('RT driver release or strict modpost evidence is missing')
+    if 'strict_modpost_exit=0' not in (drivers / 'modpost-strict.log').read_text().splitlines():
+        raise ValueError('RT strict modpost did not pass')
+    directory = drivers / 'staging/lib/modules' / identity['kernel_release'] / 'extra'
+    listed = metadata.get('modules', [])
+    names = [item['file'] for item in listed]
+    if not names or len(names) != len(set(names)) or any(Path(n).name != n for n in names):
+        raise ValueError('Invalid RT module manifest')
+    if {p.name for p in directory.glob('*.ko')} != set(names):
+        raise ValueError('RT module set differs from its manifest')
+    exports = {line.split()[1] for line in (source / 'vmlinux.symvers').read_text().splitlines() if len(line.split()) >= 2}
+    required = {}
+    for item in listed:
+        path = directory / item['file']
+        if sha(path) != item['sha256'] or module_vermagic(path) != identity['module_vermagic']:
+            raise ValueError('RT module bytes or actual vermagic mismatch: ' + item['file'])
+        strings = run('readelf', '-p', '__ksymtab_strings', path).decode()
+        exports.update(re.findall(r'^\s*\[\s*[0-9a-f]+\]\s+(\S+)\s*$', strings, re.M))
+        undefined = run('nm', '-u', path).decode()
+        required[item['file']] = {line.split()[-1] for line in undefined.splitlines() if line.split()[0] == 'U'}
+    missing = {name: sorted(symbols - exports) for name, symbols in required.items() if symbols - exports}
+    if missing:
+        raise ValueError('RT module strong-symbol closure failed: ' + repr(missing))
+    return {'module_count': len(listed), 'module_vermagic': identity['module_vermagic'],
+            'driver_identity_sha256': sha(drivers / 'identity.json'), 'strong_symbol_closure': True}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--factory-fit', type=Path, required=True)
@@ -71,6 +110,7 @@ def main():
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--factory-modules', type=Path, default=Path('rootfs/komod'))
     p.add_argument('--module-list', type=Path, default=Path('board/hi3516cv610/modules.list'))
+    p.add_argument('--rt-drivers', type=Path, help='Matching RT driver artifact root, including identity and staging')
     args = p.parse_args()
     source = args.kernel_dir.resolve()
     output = args.output_dir.resolve()
@@ -81,9 +121,13 @@ def main():
     fit_layout(factory)
     fit_layout(fit)
     identity = kernel_image_identity(fit)
-    validate_factory_modules(identity, args.factory_modules, args.module_list)
-    if identity['kernel_release'] != '5.10.221':
-        p.error('This board repack entry accepts the ordinary kernel only')
+    driver_proof = None
+    if args.rt_drivers:
+        driver_proof = validate_rt_drivers(source, identity, args.rt_drivers.resolve())
+    else:
+        validate_factory_modules(identity, args.factory_modules, args.module_list)
+        if identity['kernel_release'] != '5.10.221':
+            p.error('RT repack requires explicit matching --rt-drivers inputs')
     with tempfile.TemporaryDirectory(prefix='cam-board-fit-') as scratch:
         work = Path(scratch)
         dtb = work / 'board.dtb'
@@ -93,26 +137,34 @@ def main():
         if 'hisilicon,hi3516cv610' not in prop(dtb, '/', 'compatible').split():
             p.error('Factory DTB does not identify Hi3516CV610')
         appended = replace_appended_dtb(zimage, dtb)
-        its = Path('board/hi3516cv610/kernel.its').read_text()
+        template = Path('board/hi3516cv610/kernel.its').read_text()
+        if driver_proof:
+            template = template.replace('CV610 Linux kernel', 'CV610 PREEMPT_RT board kernel')
+        its = template
         its = its.replace('arch/arm/boot/dts/hi3516cv610-demb.dtb', 'board.dtb').replace('arch/arm/boot/zImage', 'zImage')
         (work / 'kernel.its').write_text(its)
         subprocess.run(['mkimage', '-f', 'kernel.its', 'uImage'], cwd=work, check=True,
                        env={**os.environ, 'SOURCE_DATE_EPOCH': '1796227200'}, stdout=subprocess.DEVNULL)
         built = kernel_image_identity(work / 'uImage')
-        validate_factory_modules(built, args.factory_modules, args.module_list)
+        if built['module_vermagic'] != identity['module_vermagic']:
+            raise ValueError('Repacking changed the actual kernel ABI')
+        if not driver_proof:
+            validate_factory_modules(built, args.factory_modules, args.module_list)
         output.mkdir(parents=True, exist_ok=True)
         # Copy the existing effective build configuration and patch receipts;
         # only the supplied DTB and FIT envelope differ from that build.
-        for name in ['.config', 'kernel-patches.SHA256SUMS', 'kernel-base-commit', 'initramfs-identity.json', 'rescue-busybox.config', 'initramfs.cpio']:
+        for name in ['.config', 'kernel-patches.SHA256SUMS', 'kernel-base-commit', 'initramfs-identity.json', 'rescue-busybox.config', 'initramfs.cpio', 'vmlinux', 'System.map', 'vmlinux.symvers', 'Module.symvers']:
             if (source / name).is_file():
                 shutil.copy2(source / name, output / name)
+        if (source / 'kernel-patches').is_dir():
+            shutil.copytree(source / 'kernel-patches', output / 'kernel-patches', dirs_exist_ok=True)
         target_dtb = output / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
         target_dtb.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(dtb, target_dtb)
         shutil.copy2(dtb, output / 'factory-board.dtb')
         shutil.copy2(zimage, output / 'arch/arm/boot/zImage')
         shutil.copy2(work / 'uImage', output / 'uImage')
-        (output / 'kernel.its').write_text(Path('board/hi3516cv610/kernel.its').read_text())
+        (output / 'kernel.its').write_text(template)
         (output / 'kernel-release').write_text(built['kernel_release'] + '\n')
         (output / 'module-vermagic').write_text(built['module_vermagic'] + '\n')
         (output / 'kernel-identity.json').write_text(json.dumps(built, indent=2) + '\n')
@@ -123,6 +175,8 @@ def main():
                    'dtb_source': 'private_factory_fit', 'kernel_identity': built,
                    'appended_dtb': appended, 'flash_written': False,
                    'reproduction': 'Run this entry with the recorded factory FIT and matching kernel build.'}
+        if driver_proof:
+            receipt['rt_driver_validation'] = driver_proof
         (output / 'board-fit-identity.json').write_text(json.dumps(receipt, indent=2) + '\n')
         # Verify the packed payload, rather than only the input files.
         verify = work / 'verify.dtb'

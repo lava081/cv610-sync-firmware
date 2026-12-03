@@ -33,10 +33,12 @@ class Watchdog(unittest.TestCase):
         self.connections = []
         self.device_fds = []
 
-    def start(self, fail=None):
+    def start(self, fail=None, extra=None):
         env = {**os.environ, 'RESCUE_TEST_TRACE': str(self.trace), 'RESCUE_TEST_DEVICE': str(self.device)}
         if fail:
             env['RESCUE_TEST_FAIL'] = fail
+        if extra:
+            env.update(extra)
         self.server = subprocess.Popen([str(BINARY), '--socket', str(self.socket)], env=env)
         self.until(lambda: self.socket.exists())
         self.until(lambda: self.status() in ('RESCUE', 'APP_LOST'))
@@ -185,6 +187,24 @@ while True:time.sleep(1)
         self.assertEqual(self.command(c, 'RESUME'), 'OK')
         self.assertEqual(self.command(c, 'TAKE'), 'READY')
         self.assertEqual(self.command(c, 'FAILED'), 'OK')
+
+    def test_partial_disable_failure_rearms_before_claiming_rescue(self):
+        self.start(extra={'RESCUE_TEST_DISABLE_STATUS_FAIL': '1'})
+        c = self.connect()
+        self.assertEqual(self.command(c, 'TAKE'), 'UNAVAILABLE')
+        self.assertEqual(self.status(), 'RESCUE')
+        operations = self.trace.read_text().splitlines()
+        index = operations.index('DISABLE')
+        self.assertEqual(operations[index:index+7], ['DISABLE', 'GETSTATUS', 'TIMEOUT', 'GETTIMEOUT', 'ENABLE', 'FEED', 'GETSTATUS'])
+        self.assertEqual(self.command(c, 'TAKE'), 'READY')
+        self.assertEqual(self.command(c, 'FAILED'), 'OK')
+
+    def test_partial_disable_and_rearm_failure_never_claims_rescue(self):
+        self.start(extra={'RESCUE_TEST_DISABLE_STATUS_FAIL': '1', 'RESCUE_TEST_REARM_FAIL': '1'})
+        c = self.connect()
+        self.assertEqual(self.command(c, 'TAKE'), 'UNAVAILABLE')
+        self.until(lambda: self.status() == 'WAIT')
+        self.assertEqual(self.command(c, 'TAKE'), 'UNAVAILABLE')
 
     @unittest.skipUnless(os.geteuid() == 0, 'peer credential check needs a root test runner')
     def test_nonroot_peer_rejected_even_if_socket_permissions_relaxed(self):

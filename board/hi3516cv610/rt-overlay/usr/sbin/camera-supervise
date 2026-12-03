@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+delay=1
+while :; do
+    if [ -e /proc/1/root/run/rescue/hold ]; then sleep 1; continue; fi
+    if [ ! -e /run/camera/camera.enabled ] || [ ! -e /run/camera/media.ready ] || ! camera-media-ready; then
+        sleep 5
+        continue
+    fi
+    start=$(cut -d. -f1 /proc/uptime)
+    camera_service -c /data/config/camera.conf --deploy /data/config/deploy.json >> /tmp/log/camera.log 2>&1 &
+    child=$!
+    misses=0
+    held=0
+    while kill -0 "$child" 2>/dev/null; do
+        sleep 2
+        if [ -e /proc/1/root/run/rescue/hold ]; then
+            held=1
+            kill "$child" 2>/dev/null
+            wait "$child" 2>/dev/null
+            break
+        fi
+        if timeout 3 camera_ctl status > /dev/null 2>&1; then misses=0; else misses=$((misses+1)); fi
+        if [ "$misses" -ge 3 ]; then
+            logger -t camera 'E_SERVICE_UNRESPONSIVE; terminating blocked application'
+            kill "$child" 2>/dev/null
+            sleep 2
+            kill -KILL "$child" 2>/dev/null
+            break
+        fi
+        if [ "$(wc -c < /tmp/log/camera.log)" -gt 262144 ]; then
+            tail -c 65536 /tmp/log/camera.log > /tmp/log/camera.old
+            : > /tmp/log/camera.log
+        fi
+    done
+    wait "$child"
+    [ "$held" -eq 0 ] || continue
+    logger -t camera "E_SERVICE_EXIT; restart in ${delay}s"
+    # Bound RAM log files. The service uses stderr only; no raw recording.
+    if [ "$(wc -c < /tmp/log/camera.log)" -gt 262144 ]; then
+        tail -c 65536 /tmp/log/camera.log > /tmp/log/camera.old
+        : > /tmp/log/camera.log
+    fi
+    end=$(cut -d. -f1 /proc/uptime)
+    [ $((end-start)) -ge 60 ] && delay=1
+    sleep "$delay"
+    [ "$delay" -ge 30 ] || delay=$((delay*2))
+    [ "$delay" -le 30 ] || delay=30
+done

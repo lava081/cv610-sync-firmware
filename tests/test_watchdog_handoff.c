@@ -27,15 +27,15 @@ int __wrap_ioctl(int fd,unsigned long request,...){
     else assert(0);
     return 0;
 }
-static int opens,closes,configures,disables,feeds,delays,busy,fail_config,fail_disable;
+static int opens,closes,configures,disables,feeds,delays,busy,fail_config,fail_disable,armed,closed_armed;
 static int fake_open(const char *path){assert(!strcmp(path,"fixture-watchdog"));opens++;if(busy){busy--;errno=EBUSY;return -1;}return 9999;}
-static int fake_config(int fd){assert(fd==9999);configures++;if(fail_config){errno=EIO;return -1;}return 0;}
-static int fake_disable(int fd){assert(fd==9999);disables++;if(fail_disable){errno=EIO;return -1;}return 0;}
+static int fake_config(int fd){assert(fd==9999);configures++;if(fail_config){errno=EIO;return -1;}armed=1;return 0;}
+static int fake_disable(int fd){assert(fd==9999);disables++;armed=0;if(fail_disable){errno=EIO;return -1;}return 0;}
 static int fake_feed(int fd){assert(fd==9999);feeds++;return 0;}
-static int fake_close(int fd){assert(fd==9999);closes++;return 0;}
+static int fake_close(int fd){assert(fd==9999);closes++;closed_armed=armed;return 0;}
 static void fake_delay(void){delays++;}
 static const struct watchdog_io fake={fake_open,fake_config,fake_disable,fake_feed,fake_close,fake_delay};
-static void reset(void){opens=closes=configures=disables=feeds=delays=busy=fail_config=fail_disable=0;}
+static void reset(void){opens=closes=configures=disables=feeds=delays=busy=fail_config=fail_disable=armed=closed_armed=0;}
 struct exchange {const char *request,*answer;};
 static pid_t server(const char *path,const struct exchange *steps,size_t count){
     int fd=socket(AF_UNIX,SOCK_SEQPACKET,0);assert(fd>=0);
@@ -89,7 +89,10 @@ int main(void){
         reset();child=server(path,crash,2);assert(!watchdog_acquire(&session,"fixture-watchdog",path,&fake));
         assert(!watchdog_finish(&session,0));assert(!disables&&closes==1);reap(child);
         reset();child=server(path,crash,2);assert(!watchdog_acquire(&session,"fixture-watchdog",path,&fake));
-        fail_disable=1;assert(watchdog_finish(&session,1)<0);assert(disables==1&&closes==1);reap(child);
+        fail_disable=1;assert(watchdog_finish(&session,1)<0);assert(disables==1&&closes==1&&configures==2&&closed_armed);reap(child);
+        reset();child=server(path,crash,2);assert(!watchdog_acquire(&session,"fixture-watchdog",path,&fake));
+        fail_disable=fail_config=1;assert(watchdog_finish(&session,1)<0);
+        assert(configures==2&&!closed_armed);reap(child);
         const struct exchange release_lost[]={{"TAKE","READY"},{"ACQUIRED","OK"},{"RELEASE",NULL}};
         reset();child=server(path,release_lost,3);assert(!watchdog_acquire(&session,"fixture-watchdog",path,&fake));
         assert(watchdog_finish(&session,1)<0);assert(opens==2&&configures==2&&closes==2);reap(child);
