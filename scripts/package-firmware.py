@@ -36,6 +36,25 @@ def sha(path):
     return h.hexdigest()
 
 
+def target_compatibility(path, kernel_identity, static_dt_sha256):
+    record = json.loads(path.read_text())
+    if record.get('selected_kernel', {}).get('sha256') != kernel_identity['sha256']:
+        raise ValueError('target kernel compatibility record does not match the actual FIT')
+    if record.get('selected_static_dt_sha256') != static_dt_sha256:
+        raise ValueError('target compatibility record does not match the selected static DT')
+    audit_path = path.parent / 'dt-semantic-audit.json'
+    if sha(audit_path) != record.get('dt_semantic_receipt_sha256'):
+        raise ValueError('target semantic audit differs from the kernel compatibility receipt')
+    audit = json.loads(audit_path.read_text())
+    if (audit.get('selected_static_fdt', {}).get('sha256') != static_dt_sha256 or
+            audit.get('all_other_nodes_and_properties_equal') is not True or
+            audit.get('unknown_hardware_differences_allowed') is not False or
+            not audit.get('expected_static_tree_fingerprint') or
+            audit.get('expected_static_tree_fingerprint') != audit.get('normalized_runtime_tree_fingerprint')):
+        raise ValueError('target semantic audit does not prove matching hardware properties')
+    return record, audit_path
+
+
 def run(*cmd):
     subprocess.run([str(c) for c in cmd], check=True, env={**os.environ, 'SOURCE_DATE_EPOCH': str(EPOCH)})
 
@@ -153,14 +172,14 @@ def main():
             raise SystemExit('kernel identity record does not match the actual FIT kernel')
     if not kernel_identity:
         parser.error('RT variant requires a complete actual FIT kernel build')
-    target_kernel_record = None
+    target_kernel_record = target_semantic_path = None
     if args.target_kernel_record:
-        target_kernel_record = json.loads(args.target_kernel_record.read_text())
-        if target_kernel_record.get('selected_kernel', {}).get('sha256') != kernel_identity['sha256']:
-            parser.error('target kernel compatibility record does not match the actual FIT')
         selected_dt = kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
-        if target_kernel_record.get('selected_static_dt_sha256') != sha(selected_dt):
-            parser.error('target compatibility record does not match the selected static DT')
+        try:
+            target_kernel_record, target_semantic_path = target_compatibility(
+                args.target_kernel_record, kernel_identity, sha(selected_dt))
+        except (ValueError, KeyError, OSError) as error:
+            parser.error(str(error))
     try:
         rt_identity = validate_rt_bundle(args.rt_media_dir, kernel_dir, kernel_identity)
         run('python3', ROOT / 'scripts/verify-early-initramfs.py', '--kernel', kernel,
@@ -425,6 +444,9 @@ def main():
             raise SystemExit('board FIT identity does not match the packaged factory DTB')
         copy(board_identity, out / 'board-fit-identity.json', 0o600)
         copy(factory_dtb, out / 'factory-board.dtb', 0o600)
+    if target_kernel_record:
+        copy(args.target_kernel_record, out / 'target-kernel-identity.json', 0o600)
+        copy(target_semantic_path, out / 'dt-semantic-audit.json', 0o600)
     debug_symbols = preserve_debug_symbols(out, stage, kernel_dir, kernel_identity, rt_identity)
     source_files = subprocess.check_output(['git', 'ls-files'], cwd=ROOT, text=True).splitlines()
     manifest = {'version': VERSION, 'variant': 'rt', 'hardware_validation': 'NOT_ASSERTED_BY_PACKAGER', 'kind': 'PRIVATE_BOARD_BRINGUP_CANDIDATE',
@@ -456,9 +478,9 @@ def main():
     if board_identity.is_file():
         manifest['board_fit_identity'] = json.loads(board_identity.read_text())
     if target_kernel_record:
-        copy(args.target_kernel_record, out / 'target-kernel-identity.json', 0o600)
         manifest['target_kernel_compatibility'] = {'record': 'target-kernel-identity.json',
-            'sha256': sha(out / 'target-kernel-identity.json'), 'identity': target_kernel_record}
+            'sha256': sha(out / 'target-kernel-identity.json'), 'identity': target_kernel_record,
+            'semantic_record': 'dt-semantic-audit.json', 'semantic_sha256': sha(out / 'dt-semantic-audit.json')}
     manifest['rt_media'] = rt_identity
     manifest['distribution'] = 'PRIVATE_RT_CANDIDATE_VENDOR_PAYLOAD_RIGHTS_NOT_ESTABLISHED'
     manifest['kernel_variants'] = {'rt': {

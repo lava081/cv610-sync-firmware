@@ -2,10 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Check the public RT-only packaging interface without private inputs."""
 from pathlib import Path
+import hashlib
+import importlib.util
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+spec = importlib.util.spec_from_file_location('package_firmware', ROOT / 'scripts/package-firmware.py')
+package = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(package)
 
 class PackageCLI(unittest.TestCase):
     def invoke(self, *args):
@@ -34,6 +42,32 @@ class PackageCLI(unittest.TestCase):
                         '--factory-backup-record', '/original-firmware')
         self.assertEqual(p.returncode, 2)
         self.assertIn('cannot claim --factory-backup-record', p.stderr)
+    def test_target_semantic_receipt_hash_and_hardware_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audit = {'selected_static_fdt': {'sha256': 'STATIC'},
+                     'all_other_nodes_and_properties_equal': True,
+                     'unknown_hardware_differences_allowed': False,
+                     'expected_static_tree_fingerprint': 'MATCH',
+                     'normalized_runtime_tree_fingerprint': 'MATCH'}
+            audit_path = root / 'dt-semantic-audit.json'
+            record_path = root / 'target-kernel-identity.json'
+            def save():
+                audit_path.write_text(json.dumps(audit))
+                record = {'selected_kernel': {'sha256': 'FIT'}, 'selected_static_dt_sha256': 'STATIC',
+                          'dt_semantic_receipt_sha256': hashlib.sha256(audit_path.read_bytes()).hexdigest()}
+                record_path.write_text(json.dumps(record))
+            save()
+            self.assertEqual(package.target_compatibility(record_path, {'sha256': 'FIT'}, 'STATIC')[1], audit_path)
+            with self.assertRaisesRegex(ValueError, 'actual FIT'):
+                package.target_compatibility(record_path, {'sha256': 'OTHER'}, 'STATIC')
+            audit_path.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'differs from the kernel'):
+                package.target_compatibility(record_path, {'sha256': 'FIT'}, 'STATIC')
+            audit['unknown_hardware_differences_allowed'] = True
+            save()
+            with self.assertRaisesRegex(ValueError, 'matching hardware'):
+                package.target_compatibility(record_path, {'sha256': 'FIT'}, 'STATIC')
 
 if __name__ == '__main__':
     unittest.main()
