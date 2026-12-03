@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "watchdog_handoff.h"
+#include "watchdog_abi.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/watchdog.h>
@@ -14,10 +15,10 @@
 #include <unistd.h>
 
 static int device_open(const char *path){return open(path,O_WRONLY|O_CLOEXEC|O_NOFOLLOW);}
-static int device_feed(int fd){return ioctl(fd,WDIOC_KEEPALIVE,0);}
+static int device_feed(int fd){return ioctl(fd,CAM_WDIOC_KEEPALIVE,0);}
 static int device_disable(int fd){
     int option=WDIOS_DISABLECARD,status=0;
-    if(ioctl(fd,WDIOC_SETOPTIONS,&option)||ioctl(fd,WDIOC_GETSTATUS,&status))return -1;
+    if(ioctl(fd,CAM_WDIOC_SETOPTIONS,&option)||ioctl(fd,WDIOC_GETSTATUS,&status))return -1;
     if(status!=1){errno=EIO;return -1;}
     return 0;
 }
@@ -25,7 +26,7 @@ static int device_configure(int fd){
     int timeout=15,confirmed=0,enable=WDIOS_ENABLECARD,status=0;
     if(ioctl(fd,WDIOC_SETTIMEOUT,&timeout)||ioctl(fd,WDIOC_GETTIMEOUT,&confirmed))return -1;
     if(confirmed!=15){errno=EIO;return -1;}
-    if(ioctl(fd,WDIOC_SETOPTIONS,&enable)||device_feed(fd)||ioctl(fd,WDIOC_GETSTATUS,&status))return -1;
+    if(ioctl(fd,CAM_WDIOC_SETOPTIONS,&enable)||device_feed(fd)||ioctl(fd,WDIOC_GETSTATUS,&status))return -1;
     if(status!=2){errno=EIO;return -1;}
     return 0;
 }

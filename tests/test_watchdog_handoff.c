@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "watchdog_handoff.h"
+#include "watchdog_abi.h"
 #include <assert.h>
 #include <errno.h>
 #include <linux/watchdog.h>
@@ -18,12 +19,13 @@ static unsigned long fail_ioctl;
 int __wrap_ioctl(int fd,unsigned long request,...){
     assert(fd==8888);
     if(request==fail_ioctl){errno=EIO;return -1;}
-    if(request==WDIOC_KEEPALIVE)return 0;
+    if(request==0x80045704UL||request==0x80045705UL){errno=EPERM;return -1;}
+    if(request==0x00005705UL)return 0;
     va_list args;va_start(args,request);int *value=va_arg(args,int *);va_end(args);
     if(request==WDIOC_GETSTATUS)*value=driver_status;
     else if(request==WDIOC_GETTIMEOUT)*value=driver_timeout;
     else if(request==WDIOC_SETTIMEOUT)assert(*value==15);
-    else if(request==WDIOC_SETOPTIONS)assert(*value==WDIOS_ENABLECARD||*value==WDIOS_DISABLECARD);
+    else if(request==0xc0045704UL)assert(*value==WDIOS_ENABLECARD||*value==WDIOS_DISABLECARD);
     else assert(0);
     return 0;
 }
@@ -57,11 +59,14 @@ static pid_t server(const char *path,const struct exchange *steps,size_t count){
 }
 static void reap(pid_t child){int status;assert(waitpid(child,&status,0)==child);assert(WIFEXITED(status)&&WEXITSTATUS(status)==0);}
 int main(void){
+    int enable=WDIOS_ENABLECARD;
+    assert(__wrap_ioctl(8888,0x80045704UL,&enable)<0&&errno==EPERM);
+    assert(__wrap_ioctl(8888,0x80045705UL,0)<0&&errno==EPERM);
     assert(!watchdog_system_io.configure(8888));
     driver_status=1;assert(watchdog_system_io.configure(8888)<0);
     driver_status=2;driver_timeout=60;assert(watchdog_system_io.configure(8888)<0);
     driver_timeout=15;
-    const unsigned long failures[]={WDIOC_SETTIMEOUT,WDIOC_GETTIMEOUT,WDIOC_SETOPTIONS,WDIOC_KEEPALIVE,WDIOC_GETSTATUS};
+    const unsigned long failures[]={WDIOC_SETTIMEOUT,WDIOC_GETTIMEOUT,CAM_WDIOC_SETOPTIONS,CAM_WDIOC_KEEPALIVE,WDIOC_GETSTATUS};
     for(size_t i=0;i<sizeof failures/sizeof failures[0];i++){fail_ioctl=failures[i];assert(watchdog_system_io.configure(8888)<0);}
     fail_ioctl=0;assert(watchdog_system_io.disable(8888)<0);driver_status=1;assert(!watchdog_system_io.disable(8888));
     char directory[]="/tmp/camera-watchdog-XXXXXX";assert(mkdtemp(directory));

@@ -11,7 +11,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev3'
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev4'
 CAPACITY = 128 * 1024 * 1024
 
 
@@ -66,6 +66,15 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
         data = archive.extractfile('./' + rel).read()
         source = next(row for row in inventory['inventory'] if row['path'] == rel)
         assert hashlib.sha256(data).hexdigest() == source['sha256']
+    runtime_data = manifest.get('runtime_data_preservation')
+    if runtime_data:
+        assert runtime_data['factory_namespace_modified'] is False
+        for rel, record in runtime_data['active_files'].items():
+            member = archive.getmember('./data/' + rel)
+            assert member.mode & 0o111 == 0
+            assert hashlib.sha256(archive.extractfile(member).read()).hexdigest() == record['sha256']
+        imported_deploy = json.load(archive.extractfile('./data/config/deploy.json'))
+        assert imported_deploy['network']['ip'] == runtime_data['deployment_ip']
     if variant == 'rt':
         assert archive.extractfile('./etc/camera/VARIANT').read() == b'rt\n'
         assert not any(name == 'komod' or name.startswith('komod/') for name in names)

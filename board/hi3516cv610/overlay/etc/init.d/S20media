@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 case "$1" in stop) exit 0;; esac
+rm -f /run/camera/media.ready
 # Preserve supplied vendor 20s-debug loader dependency order for dev1.
 # NAND/DDR partition facts must be checked before overriding MMZ parameters.
-if [ -d /sys/module/ot_sys ] && [ -d /sys/module/ot_venc ]; then touch /run/camera/media.ready; exit 0; fi
 if [ "$(uname -r)" != 5.10.221 ]; then
     logger -t camera 'E_KERNEL_ABI: supplied modules require 5.10.221'
     exit 1
@@ -16,7 +16,9 @@ if [ "$os_kb" -gt 40960 ] || [ "$os_kb" -lt 24576 ]; then
     exit 1
 fi
 sensor=$(camera_ctl -c /data/config/camera.conf get sensor) || exit 1
-load-camera-media "$sensor" > /tmp/log/media-load.log 2>&1 || exit 1
+if [ ! -d /sys/module/ot_sys ] || [ ! -d /sys/module/ot_venc ]; then
+    load-camera-media "$sensor" > /tmp/log/media-load.log 2>&1 || exit 1
+fi
 for module in ot_sys ot_vi ot_isp ot_vpss ot_venc ot_h264e ot_mipi_rx; do
     [ -d "/sys/module/$module" ] || { logger -t camera "E_MODULE_MISSING $module"; exit 1; }
 done
@@ -26,9 +28,12 @@ fi
 if [ -e /proc/1/root/run/rescue/active ]; then
     # Module insertion starts the factory timer. Confirm the independent
     # ioctl feeder owns it before allowing the app to request a real lease.
-    /proc/1/root/sbin/rescue-watchdog --socket /proc/1/root/run/rescue/watchdog.sock --wait-rescue || {
-        logger -t camera 'E_RESCUE_WATCHDOG: no confirmed independent feeder'
-        exit 1
-    }
+    lease=$(/proc/1/root/sbin/rescue-watchdog --socket /proc/1/root/run/rescue/watchdog.sock --status) || lease=WAIT
+    if [ "$lease" != APP ]; then
+        /proc/1/root/sbin/rescue-watchdog --socket /proc/1/root/run/rescue/watchdog.sock --wait-rescue || {
+            logger -t camera 'E_RESCUE_WATCHDOG: no confirmed independent feeder'
+            exit 1
+        }
+    fi
 fi
 touch /run/camera/media.ready

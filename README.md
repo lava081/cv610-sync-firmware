@@ -19,7 +19,7 @@ make firmware
 
 默认工具链路径为 `gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc`，可用 `TOOLCHAIN`、`CAM_TOOLCHAIN` 修改。MPP 示例依赖固定在 [dependencies.lock.json](configs/dependencies.lock.json) 中；可用 `SDK` 指定与设备驱动匹配的 SDK。更换 SDK 后需清理 `build/sdk/` 并重新构建应用。
 
-固件打包可用 `--factory-root` 指定私有实机完整根文件系统备份（默认 `rootfs/`），精确保留账号，并把原厂 `/etc`、小型 `/root` 文本、配置与标定文件保存到非执行私有目录 `/data/factory/<清单SHA256>/`。无线校准和配置保留原路径，额外 ISP/Sensor 调参可通过 `--factory-runtime-path` 指定；原厂服务不参与启动。必需模块逐项与已验证的 `rootfs/komod/` 比较，不一致拒绝打包；不会修改输入目录。输出位于 `artifacts/cam-0.1.0-dev3/`。打包硬限制为 128 MiB 主数据区，依据 MTD/UBI 几何适配 Flash，镜像不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
+固件打包可用 `--factory-root` 指定私有实机完整根文件系统备份（默认 `rootfs/`），精确保留账号，并把原厂 `/etc`、小型 `/root` 文本、配置与标定文件保存到非执行私有目录 `/data/factory/<清单SHA256>/`。无线校准和配置保留原路径，额外 ISP/Sensor 调参可通过 `--factory-runtime-path` 指定；原厂服务不参与启动。必需模块逐项与已验证的 `rootfs/komod/` 比较，不一致拒绝打包；不会修改输入目录。输出位于 `artifacts/cam-0.1.0-dev4/`。打包硬限制为 128 MiB 主数据区，依据 MTD/UBI 几何适配 Flash，镜像不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
 
 `make kernel` 从固定 CV610 BSP 源码构建普通 Linux 5.10.221、DTB 和 FIT，启用内嵌配置查询，并为 hleth 驱动补齐软件发送时间戳。打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。
 

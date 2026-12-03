@@ -61,7 +61,7 @@ python3 scripts/repack-board-kernel.py \
 python3 scripts/package-firmware.py --variant rt \
   --kernel-dir build/kernel-rt-board \
   --rt-media-dir artifacts/rt-board-candidate/rt-drivers \
-  --normal-artifacts artifacts/cam-0.1.0-dev3 \
+  --normal-artifacts artifacts/cam-0.1.0-dev4 \
   --factory-root /absolute/private-backup/rootfs \
   --factory-backup-record /absolute/private-backup/rootfs.tar.gz \
   --geometry-from /absolute/private-backup/mtd-ubi-probe.json --ubi-device ubi0

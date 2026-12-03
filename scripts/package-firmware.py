@@ -15,12 +15,13 @@ import subprocess
 import tarfile
 from flash_geometry import CAPACITY_LIMIT, load_geometry
 from factory_preserve import preserve
+from runtime_data_preserve import preserve_runtime
 from rt_variant import validate_rt_bundle, normal_references
 from kernel_abi import factory_module_abi, kernel_image_identity, validate_factory_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev3'
+VERSION = '0.1.0-dev4'
 
 
 def sha(path):
@@ -60,6 +61,8 @@ def main():
     parser.add_argument('--ubi-device', help='select ubiN when a probe contains several UBI devices')
     parser.add_argument('--factory-root', type=Path, default=ROOT / 'rootfs', help='private extracted complete factory rootfs; never committed')
     parser.add_argument('--factory-backup-record', type=Path, help='host full-backup file or inventory: its actual SHA256 is recorded')
+    parser.add_argument('--runtime-data-root', type=Path, help='explicit current application data backup; imports only validated config/camera.conf and config/deploy.json')
+    parser.add_argument('--runtime-backup-record', type=Path, help='current data backup file or proof: its actual SHA256 is recorded')
     parser.add_argument('--factory-runtime-path', action='append', default=[], help='additional relative factory tuning/calibration file needed at its original runtime path')
     parser.add_argument('--variant', choices=['normal', 'rt'], default='normal')
     parser.add_argument('--kernel-dir', type=Path, help='validated build directory; defaults to kernel-built or kernel-rt-board')
@@ -67,6 +70,8 @@ def main():
     parser.add_argument('--normal-artifacts', type=Path, default=ROOT / ('artifacts/cam-' + VERSION), help='preserved normal package to reference for RT rollback')
     args = parser.parse_args()
     module_abi = factory_module_abi(ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
+    if args.runtime_backup_record and not args.runtime_data_root:
+        parser.error('--runtime-backup-record requires --runtime-data-root')
     is_rt = args.variant == 'rt'
     if is_rt != bool(args.rt_media_dir):
         parser.error('--rt-media-dir is required only for --variant rt')
@@ -185,6 +190,18 @@ def main():
     else:
         for name in module_names:
             copy(ROOT / 'rootfs/komod' / name, stage / 'komod' / name, 0o644)
+    runtime_data = None
+    if args.runtime_data_root:
+        def validate_runtime(camera_conf, deploy_json):
+            run('qemu-arm', '-L', stage, stage / 'usr/bin/camera_service', '-c', camera_conf,
+                '--deploy', deploy_json, '--check-config')
+        try:
+            runtime_data = preserve_runtime(args.runtime_data_root, stage, validate_runtime,
+                                            args.runtime_backup_record)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit('runtime configuration preservation: ' + str(error))
+        (out / 'runtime-data-inventory.json').write_text(json.dumps(runtime_data, indent=2) + '\n')
+        (out / 'runtime-data-inventory.json').chmod(0o600)
     for d in ['data', 'data/config', 'data/calibration', 'data/version', 'run', 'proc', 'sys', 'tmp', 'dev', 'var/log']:
         (stage / d).mkdir(parents=True, exist_ok=True)
     (stage / 'etc/camera/VERSION').write_text(VERSION + '\n')
@@ -307,6 +324,7 @@ def main():
         copy(ROOT / 'scripts/build-early-initramfs.py', out / 'legal-info/early-initramfs/build-early-initramfs.py', 0o600)
         copy(ROOT / 'scripts/verify-early-initramfs.py', out / 'legal-info/early-initramfs/verify-early-initramfs.py', 0o600)
         copy(ROOT / 'tools/rescue-watchdog.c', out / 'legal-info/early-initramfs/rescue-watchdog.c', 0o600)
+        copy(ROOT / 'include/watchdog_abi.h', out / 'legal-info/include/watchdog_abi.h', 0o600)
         shutil.copytree(ROOT / 'board/hi3516cv610/rescue', out / 'legal-info/early-initramfs/rescue', dirs_exist_ok=True)
     copy(ROOT / 'third_party/mpp-sdk/LICENSE', out / 'license-evidence/SDK-repository-LICENSE')
     if (ROOT / 'build/reports/elf-evidence.json').is_file():
@@ -341,6 +359,8 @@ def main():
                 'kernel_image_included': kernel.is_file(), 'bootloader_image_included': False,
                 'module_kernel_abi': module_abi,
                 'factory_preservation': factory_preservation,
+                'runtime_data_preservation': ({key: value for key, value in runtime_data.items()
+                                              if key not in ['inventory', 'omitted_paths']} if runtime_data else None),
                 'sdk_dependency': json.loads((ROOT / 'configs/dependencies.lock.json').read_text())['git'][0],
                 'source_sha256': {p: sha(ROOT / p) for p in source_files if (ROOT / p).is_file()},
                 'artifacts': {p.name: {'sha256': sha(p), 'size': p.stat().st_size}

@@ -60,9 +60,9 @@ build/host/rtsp_gate_server: src/rtsp.c src/rtp.c tests/rtsp_gate_server.c inclu
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/arm/rtsp_gate_server: src/rtsp.c src/rtp.c tests/rtsp_gate_server.c include/camera.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
-build/host/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h | build/host
+build/host/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h include/watchdog_abi.h | build/host
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -Wl,--wrap=ioctl -o $@
-build/arm/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h | build/arm
+build/arm/test_watchdog_handoff: src/watchdog_handoff.c tests/test_watchdog_handoff.c include/watchdog_handoff.h include/watchdog_abi.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -Wl,--wrap=ioctl -o $@
 test: host build/host/test_watchdog_handoff build/arm/test_watchdog_handoff build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check build/host/rtsp_gate_server build/arm/rtsp_gate_server
 	build/host/test_core
@@ -80,8 +80,10 @@ test: host build/host/test_watchdog_handoff build/arm/test_watchdog_handoff buil
 	python3 tests/test_flash_geometry.py
 	python3 tests/test_factory_preserve.py
 	python3 tests/test_rt_variant.py
+	python3 tests/test_runtime_data_preserve.py
 	python3 tests/test_kernel_board.py
 	python3 tests/config_persistence.py
+	python3 tests/media_startup_gate.py
 	python3 tests/supervisor_hold.py
 	python3 tests/integration.py
 	python3 tests/capture_integration.py
