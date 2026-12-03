@@ -22,7 +22,8 @@ from kernel_abi import kernel_image_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev6'
+VERSION = re.search(r'^#define CAM_VERSION "([^"]+)"$',
+                    (ROOT / 'include/camera.h').read_text(), re.M).group(1)
 DIAGNOSTIC_MAX_BYTES = 4 * 1024 * 1024
 PROGRAMS = ('camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe',
             'camera_diagnostics', 'camera_flight_dump')
@@ -448,6 +449,9 @@ def main():
         copy(args.target_kernel_record, out / 'target-kernel-identity.json', 0o600)
         copy(target_semantic_path, out / 'dt-semantic-audit.json', 0o600)
     debug_symbols = preserve_debug_symbols(out, stage, kernel_dir, kernel_identity, rt_identity)
+    with (out / 'project-source.tar.gz').open('wb') as source_archive:
+        subprocess.run(['git', 'archive', '--format=tar.gz', 'HEAD'], cwd=ROOT,
+                       stdout=source_archive, check=True)
     source_files = subprocess.check_output(['git', 'ls-files'], cwd=ROOT, text=True).splitlines()
     manifest = {'version': VERSION, 'variant': 'rt', 'hardware_validation': 'NOT_ASSERTED_BY_PACKAGER', 'kind': 'PRIVATE_BOARD_BRINGUP_CANDIDATE',
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
