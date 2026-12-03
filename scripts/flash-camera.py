@@ -732,7 +732,12 @@ class Installer:
             for name, record in manifest['runtime_data_preservation']['active_files'].items():
                 if t.run('sha256sum /data/' + shlex.quote(name)).split()[0] != record['sha256']:
                     raise RuntimeError('installed persistent configuration differs from the written package')
-            if state.get('capture_mode') != 'synchronized':
+            # deploy.json uses 'synchronized'; camera.conf and status use
+            # the canonical frame-sync name 'software'. Keep both strict.
+            configured_mode = t.run('camera_ctl -c /data/config/camera.conf get frame_sync').strip()
+            configured_gate = t.run('camera_ctl -c /data/config/camera.conf get frame_sync_gate').strip()
+            if (configured_mode != 'software' or configured_gate != '1' or
+                    state.get('capture_mode') != configured_mode):
                 raise RuntimeError('active capture service is not the formal synchronized deployment')
             expected_id = 'cv610-' + self.state['identity']['mac'].replace(':', '')
             if t.run('camera_ctl -c /data/config/camera.conf get device_id').strip() != expected_id:

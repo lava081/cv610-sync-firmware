@@ -162,8 +162,8 @@ class Guards(unittest.TestCase):
         self.installer.staging = lambda *a: None
         self.installer.scan = lambda target: {'programmed': True}
         self.installer.kernel_readback = lambda *a: None
-        status = {'watchdog_active': True, 'width': 2560, 'height': 1440, 'fps_target': 30,
-                  'capture_mode': 'synchronized'}
+        # Sanitized fields from the actual dev6 formal WAIT_CLOCK report.
+        status = json.loads((ROOT / 'tests/fixtures/flash-camera-formal-status.json').read_text())
         new = {'mac': '02:00:00:00:00:24', 'boot_id': 'new-boot'}
         responses = {'uname -a': 'Linux unit-rt', 'cat /sys/kernel/realtime': '1',
             'cat /proc/modules': '\n'.join('open_unit%d 1 0 - Live 0' % n for n in range(26)),
@@ -174,6 +174,8 @@ class Guards(unittest.TestCase):
             'sha256sum /usr/bin/camera_service': 'program file',
             'sha256sum /data/config/camera.conf': 'runtime file',
             'camera_ctl -c /data/config/camera.conf get device_id': 'cv610-' + MAC.replace(':', ''),
+            'camera_ctl -c /data/config/camera.conf get frame_sync': 'software',
+            'camera_ctl -c /data/config/camera.conf get frame_sync_gate': '1',
             'sha256sum /etc/own.cfg': flash.digest(self.installer.work / 'factory-config/etc/own.cfg') + ' file',
             'sha256sum /komod-rt/*.ko': '\n'.join('module-hash-%d /komod-rt/module%d.ko' % (n, n)
                                                   for n in range(42))}
@@ -211,6 +213,10 @@ class Guards(unittest.TestCase):
                 self.installer.phase_verify()
             responses['sha256sum /data/config/camera.conf'] = 'runtime file'
             status['capture_mode'] = 'off'
+            with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
+                self.installer.phase_verify()
+            status['capture_mode'] = 'software'
+            responses['camera_ctl -c /data/config/camera.conf get frame_sync_gate'] = '0'
             with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
                 self.installer.phase_verify()
 

@@ -1,0 +1,15 @@
+{
+  "backend": "hi3516cv610-mpp",
+  "watchdog_active": true,
+  "width": 2560,
+  "height": 1440,
+  "fps_target": 30,
+  "sync_state": "UNSYNCED",
+  "timestamp_valid": false,
+  "sensor_status": "RUNNING",
+  "isp_ok": true,
+  "capture_mode": "software",
+  "frame_sync_state": "WAIT_CLOCK",
+  "frame_sync_valid": false,
+  "capture_rate_requested": 30.0
+}
