@@ -530,19 +530,104 @@ class Installer:
         with self.connect('rescue') as t:
             RESCUE.inspect(t, receipt['busybox_sha256'])
 
+    def recover_factory_sysinit(self, t):
+        """Recover only the authenticated, already-pivoted factory wait state."""
+        from flash_handoff import SNAPSHOT, parse_snapshot, vendor_plan, signal_command
+        receipt = self.state['rescue']
+        RESCUE.inspect(t, receipt['busybox_sha256'])
+        self.fresh_profile(t)
+        mounts = [line.split() for line in t.run('cat /proc/mounts').splitlines()]
+        volume = next(v for v in self.state['flash_profile']['ubi_volumes']
+                      if '/dev/' + v['device'] == self.state['volume'])
+        sources = (self.state['volume'], volume['device'].split('_')[0] + ':' + volume['name'])
+        if (len([r for r in mounts if r[1] == '/' and r[2] == 'tmpfs']) != 1 or
+                len([r for r in mounts if r[1] == '/oldroot' and r[2] == 'ubifs' and r[0] in sources]) != 1 or
+                t.run('readlink /proc/1/exe').strip() != '/oldroot/bin/busybox'):
+            raise RuntimeError('unrecognized partial RAM pivot; keep rescue powered')
+        old_sha = t.run('sha256sum /oldroot/bin/busybox').split()[0]
+        if old_sha == receipt['busybox_sha256'] or t.run('sha256sum /proc/1/exe').split()[0] != old_sha:
+            raise RuntimeError('partial pivot factory init identity mismatch')
+        bundle_dir = self.args.adopt_staged_dir or self.work / 'rescue'
+        bundle = bundle_dir / 'rescue.tar.gz'
+        if (digest(bundle) != receipt['bundle_sha256'] or
+                t.run('sha256sum /rescue.tar.gz').split()[0] != receipt['bundle_sha256']):
+            raise RuntimeError('partial pivot RAM bundle differs from this transaction')
+        for name, expected in receipt['account_sha256'].items():
+            if t.run('sha256sum /etc/' + shlex.quote(name)).split()[0] != expected:
+                raise RuntimeError('partial pivot rescue account identity mismatch')
+        # Open script fds and the process tree below prove what init awaits;
+        # also refuse a later startup action that could run after this one.
+        scripts = t.run('for f in /oldroot/etc/init.d/S[0-9][0-9]*; do '
+                        '[ ! -x "$f" ] || printf "%s\\n" "$f"; done').splitlines()
+        if not scripts or scripts[-1] != '/oldroot/etc/init.d/S99rtsp.sh':
+            raise RuntimeError('factory video is not the final startup action')
+        rows = parse_snapshot(t.run(SNAPSHOT))
+        plan = vendor_plan(rows)
+        for ancestor in plan[0]['ancestors'][:-1]:
+            if t.run('sha256sum /proc/' + str(ancestor['pid']) + '/fd/10').split()[0] != t.run(
+                    'sha256sum ' + shlex.quote(ancestor['fd10'])).split()[0]:
+                raise RuntimeError('waiting factory shell script identity mismatch')
+        hashes = {row['pid']: t.run('sha256sum ' + shlex.quote(row['exe'])).split()[0] for row in plan}
+        atomic_json(self.work / 'handoff-recovery.json', {
+            'identity': self.state['identity'], 'mode': 'pivoted_factory_sysinit_wait',
+            'targets': [{key: row[key] for key in ('pid', 'ppid', 'starttime', 'exe', 'cmdline_sha256')}
+                        for row in plan], 'completed': False})
+        def signal(row, kind):
+            try:
+                if t.run('sha256sum /proc/1/exe').split()[0] == receipt['busybox_sha256']:
+                    return False
+                t.run(signal_command(row, kind, hashes[row['pid']]))
+                return True
+            except (OSError, TimeoutError):
+                return False  # Re-exec can close transport; strict reconnect follows.
+            except RuntimeError as error:
+                if 'Telnet connection closed' in str(error):
+                    return False
+                if ('IDENTITY_CHANGED' in str(error) and
+                        t.run('sha256sum /proc/1/exe').split()[0] == receipt['busybox_sha256']):
+                    return False
+                raise
+        for row in plan:
+            if not signal(row, 'TERM'):
+                return
+        end = min(self.deadline, time.monotonic() + 5)
+        while time.monotonic() < end:
+            try:
+                if t.run('sha256sum /proc/1/exe').split()[0] == receipt['busybox_sha256']:
+                    return
+            except (OSError, TimeoutError):
+                return
+            except RuntimeError as error:
+                if 'Telnet connection closed' in str(error):
+                    return
+                raise
+            time.sleep(0.5)
+        # Escalation is bounded to the same two leaves and original ancestors.
+        for row in plan:
+            if not signal(row, 'KILL'):
+                return
+
     def phase_handoff(self):
         self.require('stage')
         self.images()
         # Factory takeover only. Existing early PID1 upgrades must use their
         # watchdog hold protocol; never send init signals to a child linuxrc.
         ready = False
+        pivoted = False
+        recovery_attempted = False
         try:
             with self.connect('rescue') as t:
-                RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], True)
-                ready = True
-        except (OSError, TimeoutError, RuntimeError):
+                RESCUE.inspect(t, self.state['rescue']['busybox_sha256'])
+                pivoted = t.run("awk '$2==\"/\"{print $3}' /proc/mounts").strip() == 'tmpfs'
+                if pivoted:
+                    if t.run('sha256sum /proc/1/exe').split()[0] == self.state['rescue']['busybox_sha256']:
+                        ready = True
+                    else:
+                        recovery_attempted = True
+                        self.recover_factory_sysinit(t)
+        except (OSError, TimeoutError):
             pass
-        if not ready:
+        if not ready and not pivoted:
             with self.connect() as t:
                 if t.run('readlink /proc/1/root').strip() != '/' or t.run(
                         '[ ! -e /proc/1/root/sbin/real-root-supervise ] && echo factory || echo early').strip() != 'factory':
@@ -556,6 +641,13 @@ class Installer:
         while not ready:
             try:
                 with self.connect('rescue') as t:
+                    RESCUE.inspect(t, self.state['rescue']['busybox_sha256'])
+                    if (not recovery_attempted and t.run('readlink /proc/1/exe').strip() == '/oldroot/bin/busybox'):
+                        recovery_attempted = True
+                        try:
+                            self.recover_factory_sysinit(t)
+                        except RuntimeError as error:
+                            raise ValueError('factory handoff recovery refused: ' + str(error)) from error
                     RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], True)
                     ready = True
             except (OSError, TimeoutError, RuntimeError):
@@ -563,6 +655,7 @@ class Installer:
                     raise
                 time.sleep(1)
         with self.connect('rescue') as t:
+            RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], True)
             # After PID1 re-execs static RAM init, terminate only old-root
             # processes. No command below may signal PID1 or lazily unmount.
             t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '

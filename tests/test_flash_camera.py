@@ -340,6 +340,57 @@ class Guards(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'image changed'):
             self.installer.images()
 
+    def test_handoff_resumes_partial_pivot_and_handles_new_pivot_without_reentering(self):
+        for initially_pivoted in (True, False):
+            with self.subTest(initially_pivoted=initially_pivoted):
+                current = {'pivoted': initially_pivoted, 'reexec': False}
+                commands, connections, recovered, inspections = [], [], [], []
+                self.installer.state.update(phases={'stage': {'status': 'verified'}},
+                                            rescue={'busybox_sha256': 'new-busybox'})
+                self.installer.images = lambda: None
+                self.installer.rescue = lambda t, **k: self.assertTrue(k['unmounted'])
+                def run(command, **kwargs):
+                    commands.append(command)
+                    if command.startswith('awk '):
+                        return 'tmpfs' if current['pivoted'] else 'ubifs'
+                    if command == 'sha256sum /proc/1/exe':
+                        return ('new-busybox' if current['reexec'] else 'old-busybox') + ' file'
+                    if command == 'readlink /proc/1/exe':
+                        return '/oldroot/bin/busybox' if current['pivoted'] else '/bin/busybox'
+                    if command == 'readlink /proc/1/root':
+                        return '/'
+                    if command.startswith('[ ! -e /proc/1/root/sbin/'):
+                        return 'factory'
+                    if command.startswith('nohup '):
+                        current['pivoted'] = True
+                    if 'echo absent || echo registered' in command:
+                        return 'absent'
+                    if command == 'cat /proc/mounts':
+                        return ''
+                    return ''
+                target = SimpleNamespace(run=run)
+                @contextlib.contextmanager
+                def connect(mode='factory', **kwargs):
+                    connections.append(mode)
+                    yield target
+                self.installer.connect = connect
+                def inspect(t, expected, require_pid1=False):
+                    inspections.append(require_pid1)
+                    if require_pid1 and not current['reexec']:
+                        raise RuntimeError('old PID1')
+                def recover(t):
+                    recovered.append(True)
+                    current['reexec'] = True
+                self.installer.recover_factory_sysinit = recover
+                with patch.object(flash.RESCUE, 'inspect', side_effect=inspect), \
+                        patch.object(flash.RESCUE, 'planned_shutdown'):
+                    self.installer.phase_handoff()
+                self.assertEqual(len(recovered), 1)
+                self.assertEqual(sum('rescue-enter ' in c for c in commands), int(not initially_pivoted))
+                self.assertEqual(connections.count('factory'), int(not initially_pivoted))
+                self.assertTrue(inspections[-1])
+                self.assertFalse(any('nandwrite' in c or 'ubiupdatevol' in c for c in commands))
+
     def test_ram_requires_memory_and_separate_mount_free_space(self):
         calls = []
         class Target:
