@@ -1,0 +1,2 @@
+# Unified-diff context prefixes can precede blank source lines.
+0001-use-public-spinlock-header.patch -whitespace
