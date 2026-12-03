@@ -26,8 +26,21 @@ IAC, WILL, WONT, DO, DONT, SB, SE = 255, 251, 252, 253, 254, 250, 240
 
 
 class Telnet:
-    def __init__(self, host, port, username, password):
-        self.sock = socket.create_connection((host, port), timeout=8)
+    def __init__(self, host, port, username, password, interface=None):
+        self.password_authenticated = False
+        if interface:
+            if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', interface):
+                raise ValueError('invalid bound network interface')
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b'\0')
+                self.sock.settimeout(8)
+                self.sock.connect((host, port))
+            except Exception:
+                self.sock.close()
+                raise
+        else:
+            self.sock = socket.create_connection((host, port), timeout=8)
         self.sock.settimeout(1)
         self.state = 'data'
         self.command = 0
@@ -41,6 +54,7 @@ class Telnet:
                 result = self.until(rb'(?im)(?:login incorrect|login:|[#\$] ?$)', 10)
                 if re.search(rb'(?i)(?:login incorrect|login:)', result):
                     raise RuntimeError('Telnet authentication failed; set CAM_TELNET_PASSWORD locally')
+                self.password_authenticated = True
 
     def feed(self, raw):
         output = bytearray()

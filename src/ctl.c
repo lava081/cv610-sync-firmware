@@ -16,7 +16,7 @@ int main(int argc,char **argv){
         if(config_apply_deploy(argv[i+1],&c)){fprintf(stderr,"invalid deploy.json; configuration unchanged\n");return 2;}
         if(config_save(config,&c)){perror("save");return 1;}puts("runtime deployment configuration applied; capture mode takes effect on next service start");return 0;
     }
-    if(!strcmp(argv[i],"set")&&i+3==argc){struct cam_config c;char err[256];if(config_load(config,&c,err,sizeof err)){fprintf(stderr,"%s\n",err);return 1;}if(config_set(&c,argv[i+1],argv[i+2]))return 2;if(config_save(config,&c)){perror("save");return 1;}puts("saved; restart service to apply");return 0;}
+    if(!strcmp(argv[i],"set")&&i+3==argc){struct cam_config c;char err[256];if(config_load(config,&c,err,sizeof err)){fprintf(stderr,"%s\n",err);return 1;}if(config_set(&c,argv[i+1],argv[i+2]))return 2;if(config_save(config,&c)){perror("save");return 1;}puts("{\"saved\":true,\"restart_required\":true,\"note\":\"deploy.json capture settings override camera.conf on startup\"}");return 0;}
     if(!strcmp(argv[i],"get")&&i+2==argc){
         struct cam_config c;char err[256];if(config_load(config,&c,err,sizeof err))return 1;
 #define GET(F) if(!strcmp(argv[i+1],#F)){puts(c.F);return 0;}
@@ -24,7 +24,7 @@ int main(int argc,char **argv){
 #undef GET
         if(!strcmp(argv[i+1],"ptp_domain")){printf("%u\n",c.ptp_domain);return 0;}
 #define GET_NUM(F) if(!strcmp(argv[i+1],#F)){printf("%u\n",c.F);return 0;}
-        GET_NUM(fps) GET_NUM(frame_phase_us) GET_NUM(frame_tolerance_us) GET_NUM(frame_sync_gate) GET_NUM(exposure_us)
+        GET_NUM(fps) GET_NUM(frame_phase_us) GET_NUM(frame_tolerance_us) GET_NUM(frame_sync_gate) GET_NUM(exposure_us) GET_NUM(exposure_level) GET_NUM(gain_auto) GET_NUM(gain_max_q10) GET_NUM(digital_gain_max_q10) GET_NUM(isp_gain_max_q10) GET_NUM(ae_auto) GET_NUM(gain_q10)
 #undef GET_NUM
         return 2;
     }

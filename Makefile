@@ -52,6 +52,14 @@ build/host/test_frame_sync: src/config.c src/frame_sync.c tests/test_frame_sync.
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -lm -o $@
 build/arm/test_frame_sync: src/config.c src/frame_sync.c tests/test_frame_sync.c include/camera.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+build/host/test_isp_exposure: src/config.c tests/test_isp_exposure.c include/camera.h include/isp_exposure.h | build/host
+	$(CC_HOST) $(COMMON_FLAGS) $(SDK_INCLUDES) $(filter %.c,$^) $(LDFLAGS) -o $@
+build/arm/test_isp_exposure: src/config.c tests/test_isp_exposure.c include/camera.h include/isp_exposure.h | build/arm
+	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(SDK_INCLUDES) $(filter %.c,$^) $(LDFLAGS) -o $@
+build/host/test_service_control: src/config.c src/deploy_config.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/host
+	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
+build/arm/test_service_control: src/config.c src/deploy_config.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/arm
+	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/host/test_capture_config: src/config.c src/deploy_config.c tests/test_capture_config.c include/camera.h | build/host
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/arm/test_capture_config: src/config.c src/deploy_config.c tests/test_capture_config.c include/camera.h | build/arm
@@ -84,7 +92,11 @@ build/host/test_flight_recorder: src/flight_recorder.c src/watchdog_handoff.c te
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/arm/test_flight_recorder: src/flight_recorder.c src/watchdog_handoff.c tests/test_flight_recorder.c include/flight_recorder.h include/watchdog_handoff.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
-test: host build/arm/test_flight_recorder build/arm/camera_flight_dump build/arm/camera_diagnostics build/host/test_watchdog_handoff build/arm/test_watchdog_handoff build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check build/host/rtsp_gate_server build/arm/rtsp_gate_server
+test: build/host/test_isp_exposure build/arm/test_isp_exposure build/host/test_service_control build/arm/test_service_control host build/arm/test_flight_recorder build/arm/camera_flight_dump build/arm/camera_diagnostics build/host/test_watchdog_handoff build/arm/test_watchdog_handoff build/arm/camera_service-sim build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check build/host/rtsp_gate_server build/arm/rtsp_gate_server
+	build/host/test_isp_exposure
+	qemu-arm -L rootfs build/arm/test_isp_exposure
+	build/host/test_service_control
+	qemu-arm -L rootfs build/arm/test_service_control
 	build/host/test_core
 	build/host/test_flight_recorder
 	qemu-arm -L rootfs build/arm/test_flight_recorder
@@ -112,6 +124,7 @@ test: host build/arm/test_flight_recorder build/arm/camera_flight_dump build/arm
 	python3 tests/diagnostics.py
 	python3 tests/integration.py
 	python3 tests/capture_integration.py
+	python3 tests/rtsp_service_control.py
 	python3 tests/frame_sync_integration.py
 	python3 tests/gpio_reference_integration.py
 	python3 tests/rtsp_gate_integration.py

@@ -165,6 +165,7 @@ def exercise(architecture, codec, transport):
                 types = [((p[12] >> 1) & 63) if codec == 'h265' else p[12] & 31 for p in key]
                 assert types == ([32, 33, 34, 19] if codec == 'h265' else [7, 8, 5])
                 first.drain_reports()
+                first.request('GET_PARAMETER')  # Keepalive preserves active RTP admission.
 
                 second = Client(server_port, transport)
                 clients.append(second)

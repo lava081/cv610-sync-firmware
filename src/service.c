@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t stopping;
+#include "service_control.h"
 static void stop(int sig){flight_note_signal(sig);stopping=1;}
 static int diagnostic_exit(int rc){flight_record(FR_APP_EXIT,rc?FR_EXIT_FAILURE:FR_EXIT_NORMAL,rc);flight_close();return rc;}
 static int observe_wall(struct clock_model *clock,struct clock_sample *previous,struct clock_sample *sample){
@@ -183,7 +184,7 @@ static void serve_control(int server,const char *json,const struct frame_meta *m
             else if(!strcmp(req,"reload\n")){
                 struct cam_config candidate;char err[256];if(config_load(config_path,&candidate,err,sizeof err)||(deploy_path&&config_apply_deploy(deploy_path,&candidate)))strcpy(out,"{\"error\":\"E_CONFIG\"}\n");
                 else if(strcmp(candidate.frame_sync,c->frame_sync)||strcmp(candidate.external_edge,c->external_edge)||candidate.frame_phase_us!=c->frame_phase_us||candidate.frame_tolerance_us!=c->frame_tolerance_us||candidate.frame_sync_gate!=c->frame_sync_gate||
-                        (strcmp(c->frame_sync,"off")&&(candidate.exposure_us!=c->exposure_us||candidate.ae_auto!=c->ae_auto||candidate.gain_q10!=c->gain_q10)))
+                        (strcmp(c->frame_sync,"off")&&(candidate.exposure_us!=c->exposure_us||candidate.ae_auto!=c->ae_auto||candidate.gain_q10!=c->gain_q10||candidate.gain_auto!=c->gain_auto||candidate.gain_max_q10!=c->gain_max_q10||candidate.digital_gain_max_q10!=c->digital_gain_max_q10||candidate.isp_gain_max_q10!=c->isp_gain_max_q10)))
                     strcpy(out,"{\"restart_required\":true,\"reason\":\"capture configuration applies on service start\"}\n");
                 else if(candidate.width!=c->width||candidate.height!=c->height||candidate.fps!=c->fps||strcmp(candidate.codec,c->codec)||strcmp(candidate.sensor,c->sensor)||candidate.wdr!=c->wdr||candidate.watchdog!=c->watchdog||candidate.gop!=c->gop||candidate.bitrate_kbps!=c->bitrate_kbps||candidate.profile!=c->profile||candidate.rtsp_port!=c->rtsp_port||strcmp(candidate.rc_mode,c->rc_mode)||candidate.low_delay!=c->low_delay){stopping=1;strcpy(out,"{\"restarting\":true,\"reason\":\"media configuration\"}\n");}
                 else if(media_apply(media,&candidate)){if(media_apply(media,c))stopping=1;strcpy(out,"{\"error\":\"E_APPLY\"}\n");}
@@ -196,7 +197,7 @@ static void serve_control(int server,const char *json,const struct frame_meta *m
                 struct media_health h;media_health(media,&h);struct rusage usage;getrusage(RUSAGE_SELF,&usage);
                 struct transport_stats transport;rtsp_stats(rtsp,&transport);
                 char link_path[128];snprintf(link_path,sizeof link_path,"/sys/class/net/%s/carrier",c->interface);FILE *carrier=fopen(link_path,"r");int link=-1;if(carrier){if(fscanf(carrier,"%d",&link)!=1)link=-1;fclose(carrier);}
-                snprintf(out,sizeof out,"{\"captured\":%"PRIu64",\"capture_drops\":%"PRIu64",\"encode_drops_estimate\":%"PRIu64",\"sensor_ok\":%s,\"isp_ok\":%s,\"exposure_time_us\":%u,\"gain_q10\":%u,\"color_temperature\":%u,\"snapshot_state\":%d,\"raw_state\":%d,\"network_carrier\":%d,\"max_rss_kib\":%ld,\"cpu_user_us\":%"PRIu64",\"cpu_system_us\":%"PRIu64",\"rtp_packets\":%"PRIu64",\"rtp_octets\":%"PRIu64",\"rtcp_receiver_reports\":%"PRIu64",\"receiver_jitter_90khz\":%u,\"receiver_cumulative_loss\":%d,\"rtcp_rtt_ns\":%"PRIu64"}\n",h.captured,h.capture_drops,h.encode_drops,h.sensor_ok?"true":"false",h.isp_ok?"true":"false",h.exposure_us,h.gain_q10,h.color_temp,h.snapshot_state,h.raw_state,link,usage.ru_maxrss,(uint64_t)usage.ru_utime.tv_sec*1000000+(uint64_t)usage.ru_utime.tv_usec,(uint64_t)usage.ru_stime.tv_sec*1000000+(uint64_t)usage.ru_stime.tv_usec,transport.packets,transport.octets,transport.reports,transport.jitter_90khz,transport.cumulative_loss,transport.rtt_ns);
+                snprintf(out,sizeof out,"{\"captured\":%"PRIu64",\"capture_drops\":%"PRIu64",\"encode_drops_estimate\":%"PRIu64",\"sensor_ok\":%s,\"isp_ok\":%s,\"exposure_time_us\":%u,\"gain_q10\":%u,\"digital_gain_q10\":%u,\"isp_gain_q10\":%u,\"average_luma\":%u,\"exposure_level\":%u,\"gain_auto\":%s,\"gain_at_minimum\":%s,\"gain_at_limit\":%s,\"color_temperature\":%u,\"snapshot_state\":%d,\"raw_state\":%d,\"network_carrier\":%d,\"max_rss_kib\":%ld,\"cpu_user_us\":%"PRIu64",\"cpu_system_us\":%"PRIu64",\"rtp_packets\":%"PRIu64",\"rtp_octets\":%"PRIu64",\"rtcp_receiver_reports\":%"PRIu64",\"receiver_jitter_90khz\":%u,\"receiver_cumulative_loss\":%d,\"rtcp_rtt_ns\":%"PRIu64"}\n",h.captured,h.capture_drops,h.encode_drops,h.sensor_ok?"true":"false",h.isp_ok?"true":"false",h.exposure_us,h.gain_q10,h.digital_gain_q10,h.isp_gain_q10,h.average_luma,c->exposure_level,c->gain_auto?"true":"false",(h.isp_ok&&h.gain_q10<=1024&&h.digital_gain_q10<=1024&&h.isp_gain_q10<=1024)?"true":"false",(h.isp_ok&&h.gain_q10>=c->gain_max_q10*95/100&&h.digital_gain_q10>=c->digital_gain_max_q10*95/100&&h.isp_gain_q10>=c->isp_gain_max_q10*95/100)?"true":"false",h.color_temp,h.snapshot_state,h.raw_state,link,usage.ru_maxrss,(uint64_t)usage.ru_utime.tv_sec*1000000+(uint64_t)usage.ru_utime.tv_usec,(uint64_t)usage.ru_stime.tv_sec*1000000+(uint64_t)usage.ru_stime.tv_usec,transport.packets,transport.octets,transport.reports,transport.jitter_90khz,transport.cumulative_loss,transport.rtt_ns);
             }
             else strcpy(out,"{\"error\":\"unknown command\"}\n");
             send(fd,out,strlen(out),MSG_NOSIGNAL);
@@ -205,7 +206,7 @@ static void serve_control(int server,const char *json,const struct frame_meta *m
 }
 int main(int argc,char **argv){
     struct rlimit no_core={0,0};if(setrlimit(RLIMIT_CORE,&no_core))perror("W_CORE_LIMIT");
-    const char *config="/etc/camera/camera.conf",*sock=CAM_SOCKET,*fixture=NULL,*deploy=NULL,*diagnostics="/data/config/diagnostics.conf";int check=0;
+    const char *config="/etc/camera/camera.conf",*sock=CAM_SOCKET,*fixture=NULL,*deploy=NULL,*diagnostics="/data/config/diagnostics.conf",*control_token="/data/config/control.token";int check=0;
     for(int i=1;i<argc;i++){
         if(!strcmp(argv[i],"--version")){puts(CAM_VERSION);return 0;}
         else if(!strcmp(argv[i],"--check-config"))check=1;
@@ -213,6 +214,7 @@ int main(int argc,char **argv){
         else if(!strcmp(argv[i],"-s")&&i+1<argc)sock=argv[++i];
         else if(!strcmp(argv[i],"--fixture")&&i+1<argc)fixture=argv[++i];
         else if(!strcmp(argv[i],"--deploy")&&i+1<argc)deploy=argv[++i];
+        else if(!strcmp(argv[i],"--control-token")&&i+1<argc)control_token=argv[++i];
         else if(!strcmp(argv[i],"--diagnostics-config")&&i+1<argc)diagnostics=argv[++i];
         else {fprintf(stderr,"usage: camera_service [-c file] [-s socket] [--check-config|--version]\n");return 2;}
     }
@@ -244,6 +246,11 @@ int main(int argc,char **argv){
     }
     int wd=watchdog.fd;if(wd>=0)flight_watchdog_result(0);
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
+    struct service_control remote={.active=&c,.config_path=config,.deploy_path=deploy,.boot=boot,.media=media,.frame=&meta,.frames=ring.frame,.frame_count=&ring.count,.frame_capacity=META_CAPACITY};
+    service_control_token(&remote,control_token);
+    rtsp_set_control(r,service_parameters,service_parameters_flushed,&remote);
+    rtsp_set_control_authorizer(r,service_control_authorize);
+    rtsp_set_control_cancel(r,service_parameters_cancelled);
     struct frame_servo servo;frame_servo_init(&servo,&c);int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
     if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)watchdog_finish(&watchdog,0);return diagnostic_exit(1);}
     uint64_t started=cam_now(CLOCK_MONOTONIC),last=started,period=0,hash_changed=started;unsigned errors=0;int rc=0;uint32_t last_hash=0;int content_warning=0;
@@ -341,7 +348,7 @@ int main(int argc,char **argv){
         }
         if(refresh){
             frame_servo_clock(&servo,phase_clock);
-            char json[2048];status(json,sizeof json,&c,&timeline,&clock,r,started,last,errors,wd,&meta,media,&servo,&reference);flight_record(FR_IPC,FR_ENTER,0);serve_control(ctl,json,&meta,&c,boot,&ring,media,config,deploy,r);flight_record(FR_IPC,FR_EXIT,0);period=now;
+            char json[2048];status(json,sizeof json,&c,&timeline,&clock,r,started,last,errors,wd,&meta,media,&servo,&reference);snprintf(remote.status,sizeof remote.status,"%s",json);flight_record(FR_IPC,FR_ENTER,0);serve_control(ctl,json,&meta,&c,boot,&ring,media,config,deploy,r);flight_record(FR_IPC,FR_EXIT,0);period=now;
             if(wd>=0&&now-last<1000000000ULL&&timeline.seq){flight_record(FR_WATCHDOG,FR_ENTER,0);int fed=watchdog_feed(&watchdog);flight_record(FR_WATCHDOG,FR_EXIT,fed?-errno:0);flight_watchdog_result(fed);if(fed){flight_record(FR_WATCHDOG,FR_ERROR,-errno);perror("E_WATCHDOG_KEEPALIVE");rc=1;break;}}
             if(now-last>(uint64_t)c.freeze_timeout_ms*1000000){fprintf(stderr,"E_VIDEO_FREEZE no encoded frames; restarting pipeline\n");rc=1;break;}
         }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT -- deterministic transport test harness. */
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"
+#include "rtsp_control.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -26,6 +27,16 @@ static void nal(uint8_t *data,size_t *size,unsigned type,int h265,int short_pref
     data[(*size)++]=0x77;
 }
 
+static int control(void *ctx,const char *method,const char *body,size_t length,char *out,size_t capacity)
+{
+    (void)ctx;(void)length;
+    if(!strcmp(method,"GET_PARAMETER")){snprintf(out,capacity,"{\"fixture\":true}");return 200;}
+    if(strcmp(body,"action: restart\r\n")){snprintf(out,capacity,"{\"error\":\"invalid fixture\"}");return 451;}
+    snprintf(out,capacity,"{\"accepted\":true}");return 200;
+}
+static int authorize(void *ctx,const char *token){(void)ctx;return !strcmp(token,"fixture-token");}
+static void flushed(void *ctx){(void)ctx;puts("FLUSHED");fflush(stdout);}
+
 int main(int argc,char **argv)
 {
     if(argc!=3)return 2;
@@ -33,6 +44,7 @@ int main(int argc,char **argv)
     int h265=!strcmp(argv[2],"h265");
     struct rtsp_server *server=rtsp_open(port,h265);
     if(!server)return 1;
+    rtsp_set_control(server,control,flushed,NULL);rtsp_set_control_authorizer(server,authorize);
     int flags=fcntl(STDIN_FILENO,F_GETFL);
     if(flags<0||fcntl(STDIN_FILENO,F_SETFL,flags|O_NONBLOCK)){rtsp_close(server);return 1;}
     puts("READY");fflush(stdout);

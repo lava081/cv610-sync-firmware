@@ -1,0 +1,4 @@
+interface:
+  display_name: "刷写 CV610 摄像头"
+  short_description: "通过 Telnet 一次命令刷写本项目 RT 固件并设置部署地址"
+  default_prompt: "使用 $flash-camera 给下一台摄像头刷写 RT 固件并设置指定部署 IP。"

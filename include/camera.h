@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CAM_VERSION "0.1.0-dev6"
+#define CAM_VERSION "0.1.0-dev7"
 #define CAM_MAX_FRAME (2 * 1024 * 1024)
 #define CAM_SOCKET "/run/camera/control.sock"
 struct cam_config {
@@ -13,17 +13,22 @@ struct cam_config {
     char external_edge[8];
     unsigned width, height, fps, bitrate_kbps, gop, rtsp_port;
     unsigned ptp_domain, freeze_timeout_ms, watchdog, mirror, flip;
-    unsigned ae_auto, exposure_us, gain_q10, awb_auto, wb_r, wb_g, wb_b;
+    unsigned ae_auto, exposure_us, exposure_level, gain_auto, gain_max_q10, digital_gain_max_q10, isp_gain_max_q10, gain_q10, awb_auto, wb_r, wb_g, wb_b;
     unsigned drc, denoise, sharpen, dehaze, brightness, contrast, saturation;
     unsigned low_delay, profile, jpeg_quality, capture_pts_assumed;
     unsigned wdr, gamma, shading, defect_pixel, ldci;
     unsigned frame_phase_us, frame_tolerance_us, frame_sync_gate;
 };
+unsigned config_exposure_level_us(unsigned level);
 void config_defaults(struct cam_config *c);
 int config_validate(const struct cam_config *c);
 int config_load(const char *path, struct cam_config *c, char *err, size_t cap);
+const char *config_keys(void);
+const char *config_writable_keys(void);
+int config_get(const struct cam_config *c,const char *key,char *out,size_t cap);
 int config_set(struct cam_config *c, const char *key, const char *value);
 int config_save(const char *path, const struct cam_config *c);
+int config_patch_deploy(const char *path,const struct cam_config *c,int network);
 int config_apply_deploy(const char *path, struct cam_config *c);
 uint64_t cam_now(int clock_id);
 enum sync_state { UNSYNCED, SYNCING, LOCKED, HOLDOVER, FAULT };
@@ -82,7 +87,7 @@ int frame_json(char *buf, size_t cap, const struct frame_meta *m,
 struct media;
 struct capture_observation {uint64_t serial, monotonic_ns;};
 struct media_frame { const uint8_t *data; size_t size; uint64_t pts, capture_mono_ns; unsigned exposure_us; int capture_correlated; };
-struct media_health {uint64_t captured, capture_drops, encode_drops, last_capture_ns;unsigned exposure_us,gain_q10,color_temp;int sensor_ok,isp_ok,snapshot_state,raw_state;};
+struct media_health {uint64_t captured, capture_drops, encode_drops, last_capture_ns;unsigned exposure_us,gain_q10,digital_gain_q10,isp_gain_q10,average_luma,color_temp;int sensor_ok,isp_ok,snapshot_state,raw_state;};
 struct media *media_open(const struct cam_config *c, const char *fixture);
 int media_poll(struct media *m, struct media_frame *f); /* 1 frame, 0 wait, -1 fault */
 int media_capture_observation(struct media *m,struct capture_observation *observation);

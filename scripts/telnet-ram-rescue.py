@@ -33,6 +33,13 @@ def sha(path):
 
 
 def build_bundle(factory_root, out):
+    shadow = (factory_root / 'etc/shadow').read_text().splitlines()
+    hashes = [line.split(':')[1] for line in shadow if line.startswith('root:') and ':' in line]
+    passwd = [line.split(':') for line in (factory_root / 'etc/passwd').read_text().splitlines()
+              if line.startswith('root:')]
+    if (len(hashes) != 1 or not hashes[0] or hashes[0][0] in ('!', '*') or len(passwd) != 1 or
+            len(passwd[0]) != 7 or passwd[0][2] != '0' or passwd[0][6] != '/bin/sh'):
+        raise ValueError('a usable private root credential and UID 0 /bin/sh account are required')
     binary = ROOT / 'build/rescue-busybox/busybox'
     if not binary.is_file():
         raise RuntimeError('run scripts/build-rescue-busybox.sh first')
@@ -102,7 +109,8 @@ def stage(t, bundle, receipt):
     t.run('set -e; [ ! -e ' + REMOTE + ' ]; mkdir -m 700 ' + REMOTE +
           '; mount -t tmpfs -o size=20m,mode=0700 tmpfs ' + REMOTE)
     upload(t, bundle, REMOTE + '/rescue.tar.gz')
-    t.run('set -e; tar -xzf ' + REMOTE + '/rescue.tar.gz -C ' + REMOTE +
+    t.run('set -e; gzip -dc ' + REMOTE + '/rescue.tar.gz > ' + REMOTE + '/rescue.tar; '
+          'tar -xf ' + REMOTE + '/rescue.tar -C ' + REMOTE + '; rm ' + REMOTE + '/rescue.tar'
           '; mount --bind /proc ' + REMOTE + '/proc; mount --bind /sys ' + REMOTE +
           '/sys; mount --bind /dev ' + REMOTE + '/dev; mount --bind /dev/pts ' +
           REMOTE + '/dev/pts; mount -t tmpfs -o size=4m,mode=0755 tmpfs ' + REMOTE + '/run')

@@ -7,6 +7,7 @@
 #include "flight_recorder.h"
 #include "sample_comm.h"
 #include "ss_mpi_ae.h"
+#include "isp_exposure.h"
 #include "ss_mpi_awb.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -36,16 +37,21 @@ static int isp_apply(const struct cam_config *c){
     ot_isp_exposure_attr ae;ot_isp_wb_attr wb;ot_isp_csc_attr csc;ot_isp_drc_attr drc;ot_isp_nr_attr nr;ot_isp_sharpen_attr sharp;ot_isp_dehaze_attr dehaze;
     if(ss_mpi_isp_get_exposure_attr(0,&ae)||ss_mpi_isp_get_wb_attr(0,&wb)||ss_mpi_isp_get_csc_attr(0,&csc)||
        ss_mpi_isp_get_drc_attr(0,&drc)||ss_mpi_isp_get_nr_attr(0,&nr)||ss_mpi_isp_get_sharpen_attr(0,&sharp)||ss_mpi_isp_get_dehaze_attr(0,&dehaze))return -1;
-    ae.op_type=c->ae_auto?OT_OP_MODE_AUTO:OT_OP_MODE_MANUAL;ae.bypass=TD_FALSE;
-    if(strcmp(c->frame_sync,"off"))ae.auto_attr.ae_mode=OT_ISP_AE_MODE_FIX_FRAME_RATE;
-    ae.manual_attr.exp_time_op_type=ae.manual_attr.a_gain_op_type=ae.manual_attr.d_gain_op_type=ae.manual_attr.ispd_gain_op_type=OT_OP_MODE_MANUAL;
-    ae.manual_attr.exp_time=c->exposure_us;ae.manual_attr.a_gain=c->gain_q10;ae.manual_attr.d_gain=ae.manual_attr.isp_d_gain=1024;
+    camera_isp_exposure(c,&ae);
     wb.op_type=c->awb_auto?OT_OP_MODE_AUTO:OT_OP_MODE_MANUAL;wb.bypass=TD_FALSE;
     wb.manual_attr.r_gain=c->wb_r;wb.manual_attr.gr_gain=wb.manual_attr.gb_gain=c->wb_g;wb.manual_attr.b_gain=c->wb_b;
     csc.enable=TD_TRUE;csc.luma=c->brightness;csc.contr=c->contrast;csc.satu=c->saturation;
     drc.enable=c->drc;nr.enable=c->denoise;sharp.enable=c->sharpen;dehaze.enable=c->dehaze;
     if(ss_mpi_isp_set_exposure_attr(0,&ae)||ss_mpi_isp_set_wb_attr(0,&wb)||ss_mpi_isp_set_csc_attr(0,&csc)||
        ss_mpi_isp_set_drc_attr(0,&drc)||ss_mpi_isp_set_nr_attr(0,&nr)||ss_mpi_isp_set_sharpen_attr(0,&sharp)||ss_mpi_isp_set_dehaze_attr(0,&dehaze))return -1;
+    if(!c->ae_auto){
+        ot_isp_exposure_attr checked;
+        if(ss_mpi_isp_get_exposure_attr(0,&checked)||checked.op_type!=OT_OP_MODE_AUTO||
+           checked.auto_attr.ae_mode!=OT_ISP_AE_MODE_FIX_FRAME_RATE||
+           checked.auto_attr.exp_time_range.min!=c->exposure_us||checked.auto_attr.exp_time_range.max!=c->exposure_us||
+           checked.auto_attr.a_gain_range.max!=c->gain_max_q10||checked.auto_attr.d_gain_range.max!=c->digital_gain_max_q10||
+           checked.auto_attr.ispd_gain_range.max!=c->isp_gain_max_q10)return -1;
+    }
     ot_isp_gamma_attr gamma;ot_isp_shading_attr shading;ot_isp_dp_dynamic_attr dp;ot_isp_ldci_attr ldci;
     if(ss_mpi_isp_get_gamma_attr(0,&gamma)||ss_mpi_isp_get_mesh_shading_attr(0,&shading)||ss_mpi_isp_get_dp_dynamic_attr(0,&dp)||ss_mpi_isp_get_ldci_attr(0,&ldci))return -1;
     gamma.enable=c->gamma;shading.enable=c->shading;dp.enable=c->defect_pixel;ldci.enable=c->ldci;
@@ -217,7 +223,7 @@ void media_health(struct media *m,struct media_health *h){
     if(m->health.sensor_ok){m->health.capture_drops=vi.lost_frame_cnt;m->health.captured=vi.interrupt_cnt;}
     flight_record(FR_MPP_QUERY_AE,FR_ENTER,0);int ae_result=ss_mpi_isp_query_exposure_info(0,&exp);flight_record(FR_MPP_QUERY_AE,FR_EXIT,ae_result);
     m->health.isp_ok=!ae_result;
-    if(m->health.isp_ok){m->health.exposure_us=exp.exp_time;m->health.gain_q10=exp.a_gain;}
+    if(m->health.isp_ok){m->health.exposure_us=exp.exp_time;m->health.gain_q10=exp.a_gain;m->health.digital_gain_q10=exp.d_gain;m->health.isp_gain_q10=exp.isp_d_gain;m->health.average_luma=exp.ave_lum;}
     flight_record(FR_MPP_QUERY_WB,FR_ENTER,0);int wb_result=ss_mpi_isp_query_wb_info(0,&wb);flight_record(FR_MPP_QUERY_WB,FR_EXIT,wb_result);
     if(!wb_result)m->health.color_temp=wb.color_temp;
     *h=m->health;

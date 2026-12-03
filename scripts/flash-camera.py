@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Authenticated, checkpointed CV610 RT installation without firmware backups.
+
+Only explicit phase/run commands contact a target. Bootloader/environment are
+never programmed. Configuration-only migration and image hashes are private.
+"""
+import argparse
+import base64
+import contextlib
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+from flash_geometry import (PROBE_COMMAND, parse_probe, geometry_from_probe,
+                            validate_volume_image, refuse_mounted_volume)
+
+ROOT = Path(__file__).resolve().parents[1]
+MAINTENANCE = '192.168.1.168'
+PHASES = ('probe', 'collect', 'prepare', 'stage', 'handoff', 'rootfs', 'kernel', 'reboot', 'verify')
+RAM = '/run/camera-flash'
+
+
+class KernelMismatch(RuntimeError):
+    """A complete successful corrected-data read differs from the image."""
+
+
+class DeadlineSession:
+    def __init__(self, session, deadline):
+        self.session, self.deadline = session, deadline
+
+    def __getattr__(self, name):
+        return getattr(self.session, name)
+
+    def run(self, command, timeout=30):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('installation deadline exceeded; inspect the recorded rescue endpoint')
+        return self.session.run(command, timeout=min(timeout, remaining))
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, ROOT / 'scripts' / filename)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+TELNET = module('flash_telnet', 'telnet-deploy.py')
+RESCUE = module('flash_rescue', 'telnet-ram-rescue.py')
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for part in iter(lambda: stream.read(1048576), b''):
+            h.update(part)
+    return h.hexdigest()
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def private_directory(path):
+    path = Path(path).resolve()
+    if path == ROOT or ROOT in path.parents:
+        result = subprocess.run(['git', 'check-ignore', '-q', str(path)], cwd=ROOT)
+        if result.returncode:
+            raise ValueError('work directory must be Git-ignored (for example build/flash/<target>)')
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.chmod(0o700)
+    return path
+
+
+def identity(t):
+    rows = t.run('cat /sys/class/net/eth0/address; cat /proc/sys/kernel/random/boot_id').split()
+    if len(rows) != 2 or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', rows[0]):
+        raise RuntimeError('target MAC/boot identity unavailable')
+    return {'mac': rows[0].lower(), 'boot_id': rows[1]}
+
+
+def checked_identity(expected, actual, allow_new_boot=False):
+    if expected['mac'] != actual['mac']:
+        raise RuntimeError('target MAC changed; refusing checkpoint reuse')
+    if not allow_new_boot and expected['boot_id'] != actual['boot_id']:
+        raise RuntimeError('target rebooted during maintenance; re-probe before continuing')
+
+
+def checked_profile(expected, actual):
+    if geometry_from_probe(expected) != geometry_from_probe(actual):
+        raise RuntimeError('target NAND/UBI geometry changed since probe')
+    for key in ('mtd', 'ubi_devices', 'ubi_volumes'):
+        # data_bytes may change with a successful update; geometry, mapping,
+        # names and volume allocation must not change across checkpoints.
+        normalize = lambda rows: sorted(({k: v for k, v in row.items() if k != 'data_bytes'}
+                                          for row in rows), key=lambda row: row['device'])
+        if normalize(expected[key]) != normalize(actual[key]):
+            raise RuntimeError('target partition/volume inventory changed since probe')
+
+
+def validate_kernel_scan(scan, image_bytes):
+    if scan.get('status') != 'ok' or not scan.get('expected_name_validated') or scan.get('name') != 'kernel':
+        raise ValueError('kernel partition identity was not independently validated')
+    if scan.get('device') != '/dev/mtd2' or scan.get('type') not in ('nand', 4):
+        raise ValueError('only the independently identified NAND kernel mtd2 may be programmed')
+    erase, size = scan['erasesize'], scan['size']
+    blocks = scan['blocks']
+    if (scan.get('scan_offset') != 0 or scan.get('scan_length') != size or
+            erase <= 0 or size > 4 * 1024 * 1024 or size % erase or
+            [b['offset'] for b in blocks] != list(range(0, size, erase)) or
+            any(type(b['bad']) is not bool for b in blocks)):
+        raise ValueError('incomplete or invalid kernel bad-block scan')
+    good = [b['offset'] for b in blocks if not b['bad']]
+    if scan['good_blocks'] != len(good) or scan['bad_blocks'] != len(blocks) - len(good):
+        raise ValueError('inconsistent kernel bad-block counts')
+    if not image_bytes or image_bytes > len(good) * erase:
+        raise ValueError('kernel image does not fit actual good eraseblocks')
+    return good
+
+
+class Installer:
+    def __init__(self, args, *, connector=None, l2=None):
+        self.args = args
+        self.work = private_directory(args.work_dir)
+        self.state_path = self.work / 'state.json'
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
+            'format': 1, 'phases': {}, 'original_firmware_backup': 'none_requested_by_user'}
+        self.connector = connector or TELNET.Telnet
+        self.l2 = l2
+        self.deadline = time.monotonic() + getattr(args, 'timeout', 1800)
+
+    def save(self):
+        atomic_json(self.state_path, self.state)
+
+    def require(self, phase):
+        if self.state['phases'].get(phase, {}).get('status') != 'verified':
+            raise RuntimeError('required phase not verified: ' + phase)
+
+    def l2_verify(self, host, mac=None):
+        if self.l2 is None:
+            import flash_l2
+            self.l2 = flash_l2
+        return self.l2.verify(self.args.interface, host, mac=mac)
+
+    @contextlib.contextmanager
+    def connect(self, mode='factory', *, allow_new_boot=False):
+        host = {'factory': self.state.get('source_host', self.args.host),
+                'rescue': MAINTENANCE, 'deployed': MAINTENANCE}[mode]
+        expected = self.state.get('identity')
+        transition = mode == 'deployed' and allow_new_boot
+        peer = self.l2_verify(host, None if transition else expected['mac'] if expected else self.args.mac)
+        t = self.connector(host, 2323 if mode == 'rescue' else self.args.port,
+                           'root', TELNET.factory_password(), interface=self.args.interface)
+        try:
+            actual = identity(t)
+            if peer['mac'] != actual['mac']:
+                raise RuntimeError('authenticated Telnet peer differs from the verified Ethernet MAC')
+            if mode in ('rescue', 'deployed') and not t.password_authenticated:
+                raise RuntimeError('RAM rescue/installed root must complete an actual password challenge')
+            if expected and not transition:
+                checked_identity(expected, actual, allow_new_boot)
+            yield DeadlineSession(t, self.deadline)
+        finally:
+            t.close()
+
+    def fresh_profile(self, t):
+        profile = parse_probe(t.run(PROBE_COMMAND))
+        checked_profile(self.state['flash_profile'], profile)
+        return profile
+
+    def images(self):
+        self.require('prepare')
+        image = Path(self.state['image_dir'])
+        if self.state.get('deployment_ip') != self.args.address:
+            raise RuntimeError('deployment address differs from the prepared transaction')
+        profile = self.state.get('video_profile')
+        if profile and profile != {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps}:
+            raise RuntimeError('video profile differs from the prepared transaction')
+        for name, expected in self.state['image_hashes'].items():
+            if not (image / name).is_file() or digest(image / name) != expected:
+                raise RuntimeError('prepared image changed: ' + name)
+        return image
+
+    def rescue(self, t, *, unmounted=False):
+        RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], require_pid1=True)
+        registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+                           '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+        if registered != 'absent' and t.run('/sbin/rescue-watchdog --status').strip() != 'RESCUE':
+            raise RuntimeError('independent RAM watchdog ownership is not confirmed')
+        profile = self.fresh_profile(t)
+        if unmounted:
+            volume = self.state['volume']
+            target = next(v for v in profile['ubi_volumes'] if '/dev/' + v['device'] == volume)
+            refuse_mounted_volume(volume, target['name'], t.run('cat /proc/mounts'), t.run('cat /proc/cmdline'))
+        return profile
+
+    def phase_probe(self):
+        if self.args.host == 'auto':
+            if self.l2 is None:
+                import flash_l2
+                self.l2 = flash_l2
+            candidates = self.l2.discover(self.args.interface, '192.168.1.0/24')
+            if self.args.mac:
+                candidates = [c for c in candidates if c['mac'] == self.args.mac.lower()]
+            if len(candidates) != 1:
+                raise RuntimeError('discovery is ambiguous; select --host and --mac explicitly')
+            self.state['source_host'] = candidates[0]['ip']
+        else:
+            self.state['source_host'] = self.args.host
+        with self.connect(allow_new_boot=True) as t:
+            actual = identity(t)
+            profile = parse_probe(t.run(PROBE_COMMAND))
+            geometry_from_probe(profile)
+            volumes = [v for v in profile['ubi_volumes'] if v['type'] == 'dynamic']
+            if len(volumes) != 1:
+                raise RuntimeError('one unambiguous dynamic root UBI volume is required')
+            if 'identity' in self.state:
+                checked_identity(self.state['identity'], actual, True)
+                # A new probe invalidates destructive checkpoints, never authorizes
+                # continuing an interrupted transaction on a different boot.
+                self.state['phases'] = {}
+            self.state.update(identity=actual, flash_profile=profile,
+                              volume='/dev/' + volumes[0]['device'])
+            self.state['probe'] = {
+                'kernel': t.run('uname -a; cat /proc/cmdline'),
+                'mtd_names': t.run('cat /proc/mtd'),
+                'protected_sha256': t.run('sha256sum /dev/mtd0 /dev/mtd1'),
+                'mounts': t.run('cat /proc/mounts'),
+                'read_only': True}
+            atomic_json(self.work / 'probe.json', {'flash_profile': profile, **self.state['probe'], 'identity': actual})
+
+    def fetch_file(self, t, remote, destination, maximum):
+        if not re.fullmatch(r'/(?:etc/ws73|etc/wireless)(?:/[A-Za-z0-9_.+-]+)+', remote):
+            raise ValueError('configuration path is outside the migration allowlist')
+        # Refuse symlink traversal on the device as well as when storing locally.
+        parents = list(Path(remote).parents)[:-1]
+        conditions = '; '.join('[ ! -L ' + shlex.quote(str(p)) + ' ]' for p in [Path(remote), *parents])
+        q = shlex.quote(remote)
+        result = t.run(f'set -e; {conditions}; [ -f {q} ]; n=$(wc -c < {q}); '
+                       f'[ "$n" -le {maximum} ]; sha256sum {q}; base64 {q}')
+        first, encoded = result.split('\n', 1)
+        payload = base64.b64decode(''.join(encoded.split()), validate=True)
+        if len(payload) > maximum or hashlib.sha256(payload).hexdigest() != first.split()[0]:
+            raise RuntimeError('configuration transfer hash/size mismatch')
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        destination.write_bytes(payload)
+        destination.chmod(0o600)
+        return {'path': remote.lstrip('/'), 'size': len(payload), 'sha256': first.split()[0]}
+
+    def phase_collect(self):
+        self.require('probe')
+        config = self.work / 'factory-config'
+        config.mkdir(mode=0o700, exist_ok=True)
+        with self.connect() as t:
+            self.fresh_profile(t)
+            names = t.run('for d in /etc/ws73 /etc/wireless; do '
+                          '[ ! -d "$d" ] || find "$d" -type f; done; true').splitlines()
+            if len(names) > 256:
+                raise RuntimeError('configuration file count exceeds migration bound')
+            records, total = [], 0
+            for name in names:
+                record = self.fetch_file(t, name, config / name.lstrip('/'), 1048576)
+                total += record['size']
+                if total > 8 * 1024 * 1024:
+                    raise RuntimeError('configuration migration exceeds 8 MiB bound')
+                records.append(record)
+            # Flattened device tree is a small hardware description, not firmware.
+            result = t.run('set -e; [ -r /sys/firmware/fdt ]; '
+                           '[ "$(wc -c < /sys/firmware/fdt)" -le 1048576 ]; '
+                           'sha256sum /sys/firmware/fdt; base64 /sys/firmware/fdt')
+            first, encoded = result.split('\n', 1)
+            data = base64.b64decode(''.join(encoded.split()), validate=True)
+            if len(data) > 1048576 or hashlib.sha256(data).hexdigest() != first.split()[0] or data[:4] != b'\xd0\x0d\xfe\xed':
+                raise RuntimeError('runtime FDT integrity failure')
+            (self.work / 'runtime.dtb').write_bytes(data)
+            (self.work / 'runtime.dtb').chmod(0o600)
+        proof = {'format': 1, 'mode': 'configuration_only', 'identity': self.state['identity'],
+                 'original_firmware_backup': 'none_requested_by_user', 'files': records,
+                 'runtime_fdt_sha256': digest(self.work / 'runtime.dtb'),
+                 'accounts_migrated_from_target': False}
+        atomic_json(self.work / 'configuration-proof.json', proof)
+
+    def phase_prepare(self):
+        self.require('collect')
+        if not self.args.image:
+            raise ValueError('--image must name the target-specific package directory')
+        image = self.args.image.resolve()
+        if not (image / 'manifest.json').is_file():
+            if not self.args.kernel_dir:
+                raise ValueError('building a target package requires --kernel-dir matching the collected FDT')
+            target_record = self.args.target_kernel_record
+            if not target_record:
+                from flash_fdt import audit_runtime_fdt
+                static_dt = self.args.kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
+                audit = audit_runtime_fdt(self.work / 'runtime.dtb', static_dt)
+                target_directory = self.work / 'target-kernel'
+                target_directory.mkdir(mode=0o700, exist_ok=True)
+                audit_file = target_directory / 'dt-semantic-audit.json'
+                atomic_json(audit_file, audit)
+                target_record = target_directory / 'target-kernel-identity.json'
+                atomic_json(target_record, {
+                    'format': 1, 'selected_kernel': {'sha256': digest(self.args.kernel_dir / 'uImage')},
+                    'selected_static_dt_sha256': digest(static_dt),
+                    'dt_semantic_receipt_sha256': digest(audit_file)})
+            runtime = self.work / 'runtime/config'
+            runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+            template = (ROOT / 'board/hi3516cv610/overlay/etc/camera/camera.conf').read_text()
+            settings = {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps,
+                        'device_id': 'cv610-' + self.state['identity']['mac'].replace(':', '')}
+            for key, value in settings.items():
+                template = re.sub(r'^' + key + r'=.*$', key + '=' + str(value), template, flags=re.M)
+            (runtime / 'camera.conf').write_text(template)
+            deploy = json.loads((ROOT / 'deploy.json').read_text())
+            deploy['network']['ip'] = self.args.address
+            atomic_json(runtime / 'deploy.json', deploy)
+            # rcS applies deploy.json with this same parser at boot. Canonicalize
+            # now so the bound runtime hash also remains stable across startup.
+            subprocess.run([str(ROOT / 'build/host/camera_ctl'), '-c', str(runtime / 'camera.conf'),
+                            'apply-deploy', str(runtime / 'deploy.json')], check=True,
+                           stdout=sys.stdout, stderr=sys.stdout)
+            command = [sys.executable, str(ROOT / 'scripts/package-firmware.py'),
+                       '--factory-config-dir', str(self.work / 'factory-config'),
+                       '--factory-config-record', str(self.work / 'configuration-proof.json'),
+                       '--accounts-dir', str(self.args.accounts_dir),
+                       '--geometry-from', str(self.work / 'probe.json'),
+                       '--runtime-data-root', str(runtime.parent), '--kernel-dir', str(self.args.kernel_dir),
+                       '--rt-media-dir', str(self.args.rt_media_dir), '--output-dir', str(image)]
+            command += ['--target-kernel-record', str(target_record)]
+            subprocess.run(command, check=True, stdout=sys.stdout, stderr=sys.stdout)
+        manifest = json.loads((image / 'manifest.json').read_text())
+        if manifest['variant'] != 'rt' or manifest.get('bootloader_image_included'):
+            raise RuntimeError('only an RT package without bootloader image is accepted')
+        preservation = manifest['factory_preservation']
+        if preservation.get('mode') != 'configuration_only':
+            raise RuntimeError('package must use target-specific configuration-only migration')
+        from factory_preserve import inventory
+        rows = inventory(self.work / 'factory-config')
+        inventory_sha = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if preservation['source_inventory_sha256'] != inventory_sha:
+            raise RuntimeError('package factory calibration/configuration differs from this target')
+        configuration_record = self.args.configuration_record or self.work / 'configuration-proof.json'
+        if preservation['configuration_record']['sha256'] != digest(configuration_record):
+            raise RuntimeError('package configuration provenance record differs from the selected proof')
+        accounts = {name: digest(self.args.accounts_dir / name) for name in ('passwd', 'shadow', 'group')}
+        if preservation.get('account_policy') != 'standard_private_accounts' or preservation.get('account_sha256') != accounts:
+            raise RuntimeError('package does not use the selected standard private accounts')
+        runtime_root = self.args.runtime_data_root or self.work / 'runtime'
+        runtime = manifest['runtime_data_preservation']['active_files']
+        for name in ('config/camera.conf', 'config/deploy.json'):
+            if digest(runtime_root / name) != runtime[name]['sha256']:
+                raise RuntimeError('package runtime configuration source hash differs: ' + name)
+        settings = dict(line.split('=', 1) for line in (runtime_root / 'config/camera.conf').read_text().splitlines()
+                        if '=' in line and not line.startswith('#'))
+        for key, value in {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps,
+                           'device_id': 'cv610-' + self.state['identity']['mac'].replace(':', '')}.items():
+            if settings.get(key) != str(value):
+                raise RuntimeError('package runtime profile differs: ' + key)
+        deploy = json.loads((runtime_root / 'config/deploy.json').read_text())
+        if (deploy['network']['ip'] != self.args.address or deploy['capture']['mode'] != 'synchronized'
+                or not deploy['capture']['gate_unsynced']):
+            raise RuntimeError('package runtime profile is not the requested strict deployment')
+        for name in ('rootfs.ubifs', 'kernel-reference.uImage'):
+            entry = manifest['artifacts'][name]
+            if digest(image / name) != entry['sha256'] or (image / name).stat().st_size != entry['size']:
+                raise RuntimeError('package artifact integrity mismatch: ' + name)
+        validate_volume_image((image / 'rootfs.ubifs').read_bytes(), self.state['flash_profile'], self.state['volume'])
+        # Runtime FDT may differ only in audited properties; require the matched
+        # target build receipt to explicitly identify the collected DT source.
+        board = json.loads((image / 'board-fit-identity.json').read_text())
+        observed = digest(self.work / 'runtime.dtb')
+        if observed not in (board.get('dtb_sha256'), board.get('runtime_fdt_sha256')):
+            compatibility = manifest.get('target_kernel_compatibility', {})
+            semantic = compatibility.get('semantic_record', '')
+            audit_path = self.args.dt_audit or (image / semantic if semantic and Path(semantic).name == semantic else None)
+            record_path = image / 'target-kernel-identity.json'
+            if not audit_path or not record_path.is_file():
+                raise RuntimeError('target FDT requires an explicit semantic audit and matched kernel receipt')
+            audit = json.loads(audit_path.read_text())
+            record = json.loads(record_path.read_text())
+            if (record['dt_semantic_receipt_sha256'] != digest(audit_path) or
+                    audit['runtime_fdt']['sha256'] != observed or
+                    audit['selected_static_fdt']['sha256'] != board['dtb_sha256'] or
+                    record['selected_kernel']['sha256'] != digest(image / 'kernel-reference.uImage') or
+                    not audit.get('all_other_nodes_and_properties_equal') or
+                    audit.get('unknown_hardware_differences_allowed') is not False):
+                raise RuntimeError('semantic target DT audit/receipt is not bound to the actual images')
+        self.state.update(image_dir=str(image), image_hashes={name: digest(image / name) for name in
+                          ('rootfs.ubifs', 'kernel-reference.uImage', 'manifest.json')},
+                          deployment_ip=self.args.address)
+        self.state['video_profile'] = {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps}
+        atomic_json(self.work / 'package-selection.json', {
+            'identity': self.state['identity'], 'configuration_record_sha256': digest(configuration_record),
+            'fresh_collection_proof_sha256': digest(self.work / 'configuration-proof.json'),
+            'configuration_inventory_sha256': inventory_sha, 'accounts_sha256': accounts,
+            'image_hashes': self.state['image_hashes'], 'runtime_files': runtime})
+
+    def phase_stage(self):
+        self.require('probe')
+        if self.args.adopt_staged_dir:
+            directory = self.args.adopt_staged_dir
+            receipt = json.loads((directory / 'receipt.json').read_text())
+            if digest(directory / 'rescue.tar.gz') != receipt['bundle_sha256']:
+                raise RuntimeError('adopted local rescue bundle hash mismatch')
+            with self.connect() as t:
+                if t.run('sha256sum ' + RESCUE.REMOTE + '/rescue.tar.gz').split()[0] != receipt['bundle_sha256']:
+                    raise RuntimeError('adopted remote rescue bundle differs')
+                if t.run('sha256sum ' + RESCUE.REMOTE + '/bin/busybox').split()[0] != receipt['busybox_sha256']:
+                    raise RuntimeError('adopted static rescue binary differs')
+            with self.connect('rescue') as t:
+                RESCUE.inspect(t, receipt['busybox_sha256'])
+                for name in ('passwd', 'shadow', 'group'):
+                    if t.run('sha256sum /etc/' + name).split()[0] != digest(self.args.accounts_dir / name):
+                        raise RuntimeError('staged rescue does not use the standard private accounts')
+                receipt['adopted_account_sha256'] = {name: digest(self.args.accounts_dir / name)
+                                                    for name in ('passwd', 'shadow', 'group')}
+            self.state['rescue'] = receipt
+            return
+        accounts = self.work / 'rescue-accounts/etc'
+        accounts.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in ('passwd', 'shadow', 'group'):
+            source = self.args.accounts_dir / name
+            if not source.is_file() or source.is_symlink():
+                raise ValueError('standard private account input must be a regular file: ' + name)
+            shutil.copyfile(source, accounts / name)
+            (accounts / name).chmod(0o600)
+        bundle, receipt = RESCUE.build_bundle(accounts.parent, self.work / 'rescue')
+        root = bundle.parent / 'root'
+        watchdog = self.args.watchdog_binary
+        if b'INTERP' in subprocess.check_output(['readelf', '-l', str(watchdog)]):
+            raise RuntimeError('RAM watchdog helper must be static')
+        shutil.copyfile(watchdog, root / 'sbin/rescue-watchdog')
+        (root / 'sbin/rescue-watchdog').chmod(0o700)
+        with (root / 'etc/inittab').open('a') as stream:
+            stream.write('::respawn:/sbin/rescue-watchdog\n')
+        with tarfile.open(bundle, 'w:gz') as archive:
+            archive.add(root, arcname='.')
+        receipt.update(bundle_sha256=digest(bundle), bundle_bytes=bundle.stat().st_size,
+                       unpacked_bytes=sum(p.stat().st_size for p in root.rglob('*') if p.is_file() and not p.is_symlink()))
+        atomic_json(bundle.parent / 'receipt.json', receipt)
+        with self.connect() as t:
+            self.fresh_profile(t)
+            # Add a separate, fixed maintenance alias; do not rename the source
+            # host or rewrite any factory startup/network configuration.
+            t.run('ifconfig eth0:maint ' + MAINTENANCE + ' netmask 255.255.255.0 up')
+            RESCUE.stage(t, bundle, receipt)
+        self.state['rescue'] = receipt
+        self.save()
+        with self.connect('rescue') as t:
+            RESCUE.inspect(t, receipt['busybox_sha256'])
+
+    def phase_handoff(self):
+        self.require('stage')
+        self.images()
+        # Factory takeover only. Existing early PID1 upgrades must use their
+        # watchdog hold protocol; never send init signals to a child linuxrc.
+        ready = False
+        try:
+            with self.connect('rescue') as t:
+                RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], True)
+                ready = True
+        except (OSError, TimeoutError, RuntimeError):
+            pass
+        if not ready:
+            with self.connect() as t:
+                if t.run('readlink /proc/1/root').strip() != '/' or t.run(
+                        '[ ! -e /proc/1/root/sbin/real-root-supervise ] && echo factory || echo early').strip() != 'factory':
+                    raise RuntimeError('existing early-root upgrade requires its verified rescue handoff')
+                RESCUE.planned_shutdown(t, '/')
+                t.run('if pidof camera_service >/dev/null; then kill $(pidof camera_service); sleep 2; fi; '
+                      '! pidof camera_service >/dev/null')
+                t.run('nohup ' + RESCUE.REMOTE + '/bin/busybox sh ' + RESCUE.REMOTE +
+                      '/sbin/rescue-enter ' + RESCUE.REMOTE + ' </dev/null >' + RESCUE.REMOTE + '/enter.log 2>&1 &')
+        deadline = time.monotonic() + 45
+        while not ready:
+            try:
+                with self.connect('rescue') as t:
+                    RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], True)
+                    ready = True
+            except (OSError, TimeoutError, RuntimeError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+        with self.connect('rescue') as t:
+            # After PID1 re-execs static RAM init, terminate only old-root
+            # processes. No command below may signal PID1 or lazily unmount.
+            t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
+                  '[ "$(readlink "$p/root" 2>/dev/null)" != /oldroot ] || kill -KILL "$n"; done')
+            registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+                               '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+            if registered != 'absent':
+                t.run('/sbin/rescue-watchdog --wait-rescue', timeout=15)
+            mounts = t.run('cat /proc/mounts')
+            paths = sorted((row.split()[1] for row in mounts.splitlines()
+                            if row.split()[1] == '/oldroot' or row.split()[1].startswith('/oldroot/')), key=len, reverse=True)
+            for path in paths:
+                t.run('umount ' + shlex.quote(path))
+            self.rescue(t, unmounted=True)
+
+    def staging(self, t, payload_bytes):
+        available = int(t.run("awk '/MemAvailable:/ {print $2}' /proc/meminfo").strip()) * 1024
+        if available < payload_bytes + 4 * 1024 * 1024:
+            raise RuntimeError('insufficient MemAvailable for one image plus 4 MiB operating margin')
+        t.run('set -e; mkdir -p ' + RAM + '; if ! awk \'$2=="' + RAM +
+              '"{found=1} END{exit !found}\' /proc/mounts; then '
+              'mount -t tmpfs -o size=12m,mode=0700 tmpfs ' + RAM + '; fi; '
+              'awk \'$2=="' + RAM + '" && $3=="tmpfs"{found=1} END{exit !found}\' /proc/mounts')
+        # df reports actual statfs available blocks for this distinct mount.
+        free = int(t.run('df -k ' + RAM + ' | tail -n 1 | awk \'{print $4}\'').strip()) * 1024
+        if free < payload_bytes + 262144:
+            raise RuntimeError('independent image tmpfs is too small or contains stale files; inspect it before retrying')
+
+    def phase_rootfs(self):
+        self.require('handoff')
+        image = self.images() / 'rootfs.ubifs'
+        with self.connect('rescue') as t:
+            profile = self.rescue(t, unmounted=True)
+            validate_volume_image(image.read_bytes(), profile, self.state['volume'])
+            self.staging(t, image.stat().st_size)
+            TELNET.upload_bytes(t, image.read_bytes(), RAM + '/rootfs.ubifs')
+            TELNET.upload_bytes(t, (ROOT / 'scripts/telnet-flash-rootfs.sh').read_bytes(), RAM + '/flash-rootfs.sh')
+            base = 'sh ' + RAM + '/flash-rootfs.sh ' + RAM + '/rootfs.ubifs ' + self.state['volume'] + ' ' + digest(image)
+            self.rescue(t, unmounted=True)
+            t.run(base, timeout=30)
+            t.run(base + ' --write', timeout=180)
+            t.run('rm ' + RAM + '/rootfs.ubifs')
+            if 'provisioning_nonce' not in self.state:
+                self.state['provisioning_nonce'] = secrets.token_hex(32)
+                self.save()
+            self.offline_verify(t, image.parent, install_nonce=True)
+            self.rescue(t, unmounted=True)
+
+    def offline_verify(self, t, image_dir, install_nonce=False):
+        # Mount only for offline program/config verification. Never start media
+        # from this root, and normally unmount even when verification fails.
+        t.run('mkdir -p /system; mount -t ubifs ' + self.state['volume'] + ' /system')
+        try:
+            nonce = self.state.get('provisioning_nonce')
+            if install_nonce and nonce:
+                t.run('umask 077; printf "%s\\n" ' + nonce + ' > /system/data/config/provisioning-id; '
+                      'chmod 600 /system/data/config/provisioning-id; sync')
+            if nonce and t.run('cat /system/data/config/provisioning-id').strip() != nonce:
+                raise RuntimeError('offline installation nonce does not match this transaction')
+            t.run('chroot /system /usr/bin/camera_service --check-config -c /data/config/camera.conf '
+                  '--deploy /data/config/deploy.json')
+            manifest = json.loads((image_dir / 'manifest.json').read_text())
+            for name, record in manifest['debug_symbols']['userspace'].items():
+                actual_sha = t.run('sha256sum /system/usr/bin/' + shlex.quote(name)).split()[0]
+                if actual_sha != record['deployed_sha256']:
+                    raise RuntimeError('offline installed program differs from the selected package: ' + name)
+            for name, record in manifest['runtime_data_preservation']['active_files'].items():
+                actual_sha = t.run('sha256sum /system/data/' + shlex.quote(name)).split()[0]
+                if actual_sha != record['sha256']:
+                    raise RuntimeError('offline persistent configuration differs from the selected package')
+            for name, expected in manifest['factory_preservation']['account_sha256'].items():
+                if t.run('sha256sum /system/etc/' + shlex.quote(name)).split()[0] != expected:
+                    raise RuntimeError('offline standard account file differs from the selected package')
+            actual = json.loads(t.run('cat /system/data/config/deploy.json'))
+            if actual['network']['ip'] != self.args.address or actual['capture']['mode'] != 'synchronized' or not actual['capture']['gate_unsynced']:
+                raise RuntimeError('prepared root configuration is not the requested strict deployment')
+            config_text = t.run('cat /system/data/config/camera.conf')
+            settings = dict(line.split('=', 1) for line in config_text.splitlines()
+                            if '=' in line and not line.startswith('#'))
+            if any(settings.get(key) != str(value) for key, value in
+                   {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps}.items()):
+                raise RuntimeError('offline video dimensions/fps differ from the prepared profile')
+        finally:
+            t.run('sync; umount /system')
+
+    def scan(self, t):
+        return json.loads(t.run(RAM + '/mtd-preflight /dev/mtd2 --name kernel'))
+
+    def kernel_readback(self, t, image, scan):
+        data = image.read_bytes()
+        good = validate_kernel_scan(scan, len(data))
+        erase = scan['erasesize']
+        for start, offset in zip(range(0, len(data), erase), good):
+            fragment = data[start:start + erase]
+            page = scan['writesize']
+            pages, tail = divmod(len(fragment), page)
+            temporary = RAM + '/kernel-readback.block'
+            command = ('set -e; dd if=/dev/mtd2 of=' + temporary + ' bs=' + str(page) + ' skip=' +
+                       str(offset // page) + ' count=' + str(pages) + ' 2>/dev/null')
+            if tail:
+                command += '; dd if=/dev/mtd2 bs=1 skip=' + str(offset + pages * page) + ' count=' + str(tail) + ' 2>/dev/null >> ' + temporary
+            command += ('; [ "$(wc -c < ' + temporary + ')" -eq ' + str(len(fragment)) + ' ]; '
+                        'r=$(sha256sum ' + temporary + '); printf "__CAM_KREAD_SHA__ %s\\n" "${r%% *}"; rm ' + temporary)
+            response = t.run(command, timeout=60)
+            hashes = re.findall(r'^__CAM_KREAD_SHA__ ([0-9a-f]{64})$', response, re.M)
+            if len(hashes) != 1:
+                raise RuntimeError('kernel readback returned no unique valid SHA marker; do not reboot')
+            actual = hashes[0]
+            if actual != hashlib.sha256(fragment).hexdigest():
+                raise KernelMismatch('kernel corrected-data readback mismatch; keep RAM rescue, do not reboot')
+
+    def phase_kernel(self):
+        self.require('rootfs')
+        image = self.images() / 'kernel-reference.uImage'
+        with self.connect('rescue') as t:
+            self.rescue(t, unmounted=True)
+            self.offline_verify(t, image.parent)
+            self.staging(t, image.stat().st_size + self.args.mtd_helper.stat().st_size)
+            TELNET.upload_bytes(t, self.args.mtd_helper.read_bytes(), RAM + '/mtd-preflight')
+            t.run('chmod 700 ' + RAM + '/mtd-preflight')
+            before = self.scan(t)
+            validate_kernel_scan(before, image.stat().st_size)
+            TELNET.upload_bytes(t, image.read_bytes(), RAM + '/kernel.uImage')
+            self.rescue(t, unmounted=True)
+            protected = t.run('sha256sum /dev/mtd0 /dev/mtd1')
+            if protected != self.state['probe']['protected_sha256']:
+                raise RuntimeError('protected boot/environment changed before kernel write')
+            try:
+                self.kernel_readback(t, image, before)
+                already_written = True
+            except KernelMismatch:
+                already_written = False
+            if not already_written:
+                t.run('set -e; flash_eraseall /dev/mtd2; nandwrite -p /dev/mtd2 ' + RAM + '/kernel.uImage; sync', timeout=180)
+            after = self.scan(t)
+            if after != before:
+                raise RuntimeError('kernel bad-block map changed during programming; do not reboot')
+            self.kernel_readback(t, image, after)
+            if t.run('sha256sum /dev/mtd0 /dev/mtd1') != protected:
+                raise RuntimeError('protected boot/environment hash changed; do not reboot')
+            self.state['kernel_scan'] = after
+            self.state['kernel_programming'] = 'verified_existing_image_no_erase' if already_written else 'programmed_and_readback_verified'
+            t.run('rm ' + RAM + '/kernel.uImage')
+
+    def phase_reboot(self):
+        self.require('kernel')
+        image = self.images() / 'kernel-reference.uImage'
+        with self.connect('rescue') as t:
+            self.rescue(t, unmounted=True)
+            self.offline_verify(t, image.parent)
+            scan = self.scan(t)
+            if scan != self.state['kernel_scan']:
+                raise RuntimeError('kernel scan changed since verified write')
+            self.kernel_readback(t, image, scan)
+            if t.run('sha256sum /dev/mtd0 /dev/mtd1') != self.state['probe']['protected_sha256']:
+                raise RuntimeError('protected partitions changed; do not reboot')
+            t.run('sync; umount ' + RAM)
+            # A framed shell ACK proves init's reboot request was actually
+            # parsed before this authenticated maintenance session closes.
+            t.run('nohup sh -c \'sleep 2; reboot\' </dev/null >/run/camera-reboot.log 2>&1 & echo REBOOT_QUEUED')
+
+    def provisioning_proof(self, t, manifest):
+        nonce = self.state.get('provisioning_nonce')
+        if nonce is not None:
+            if not re.fullmatch(r'[0-9a-f]{64}', nonce):
+                raise RuntimeError('invalid private provisioning nonce')
+            if t.run('cat /data/config/provisioning-id').strip() != nonce:
+                raise RuntimeError('installed provisioning nonce does not match the RAM write transaction')
+            return 'installation_nonce'
+        # Only a real pre-write private selection can identify the pre-nonce
+        # installation. Bind every target input, not just a common image hash.
+        selection = json.loads((self.work / 'package-selection.json').read_text())
+        proof_path = self.work / 'configuration-proof.json'
+        proof = json.loads(proof_path.read_text())
+        preservation = manifest['factory_preservation']
+        from factory_preserve import inventory
+        inventory_sha = hashlib.sha256(json.dumps(inventory(self.work / 'factory-config'),
+                                                   sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if (selection['identity'] != self.state['identity'] or proof['identity'] != self.state['identity'] or
+                selection['image_hashes'] != self.state['image_hashes'] or
+                selection['fresh_collection_proof_sha256'] != digest(proof_path) or
+                selection['configuration_record_sha256'] != preservation['configuration_record']['sha256'] or
+                selection['configuration_inventory_sha256'] != inventory_sha or
+                inventory_sha != preservation['source_inventory_sha256'] or
+                selection['accounts_sha256'] != preservation['account_sha256'] or
+                selection['runtime_files'] != manifest['runtime_data_preservation']['active_files']):
+            raise RuntimeError('legacy installation has no matching pre-write private receipt')
+        return 'pre_nonce_private_package_selection'
+
+    def phase_verify(self):
+        self.require('reboot')
+        self.images()
+        deadline = min(self.deadline, time.monotonic() + 120)
+        while True:
+            try:
+                with self.connect('deployed', allow_new_boot=True) as probe:
+                    if identity(probe)['boot_id'] == self.state['identity']['boot_id']:
+                        raise RuntimeError('waiting for the requested new boot')
+                    probe.run('camera_ctl status')
+                break
+            except (OSError, RuntimeError, TimeoutError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)
+        with self.connect('deployed', allow_new_boot=True) as t:
+            actual = identity(t)
+            if actual['boot_id'] == self.state['identity']['boot_id']:
+                raise RuntimeError('new boot identity not observed')
+            self.fresh_profile(t)
+            report = {'identity': actual, 'kernel': t.run('uname -a'),
+                      'realtime': t.run('cat /sys/kernel/realtime').strip(),
+                      'modules': t.run('cat /proc/modules'),
+                      'status': json.loads(t.run('camera_ctl status')),
+                      'addresses': t.run('ifconfig -a'),
+                      'protected_sha256': t.run('sha256sum /dev/mtd0 /dev/mtd1'),
+                      'diagnostics': t.run('pidof camera_diagnostics; test -d /data/diagnostics; '
+                                           'test -x /usr/sbin/camera-diagnostics-export; echo READY')}
+            names = [line.split()[0] for line in report['modules'].splitlines()]
+            state = report['status']
+            if report['realtime'] != '1' or len([n for n in names if n.startswith('open_')]) < 26 or any(n.startswith('ot_') for n in names):
+                raise RuntimeError('RT kernel or matched open media stack validation failed')
+            if (not state['watchdog_active'] or state['fps_target'] != self.args.fps or
+                    state['width'] != self.args.width or state['height'] != self.args.height):
+                raise RuntimeError('watchdog/30fps configuration validation failed')
+            deployment = json.loads(t.run('cat /data/config/deploy.json'))
+            if deployment['network']['ip'] != self.args.address or deployment['capture']['mode'] != 'synchronized' or not deployment['capture']['gate_unsynced']:
+                raise RuntimeError('persistent strict deployment configuration differs')
+            if report['protected_sha256'] != self.state['probe']['protected_sha256']:
+                raise RuntimeError('boot/environment were changed')
+            manifest = json.loads((self.images() / 'manifest.json').read_text())
+            for name, record in manifest['debug_symbols']['userspace'].items():
+                if t.run('sha256sum /usr/bin/' + shlex.quote(name)).split()[0] != record['deployed_sha256']:
+                    raise RuntimeError('installed program differs from the written package')
+            for name, record in manifest['runtime_data_preservation']['active_files'].items():
+                if t.run('sha256sum /data/' + shlex.quote(name)).split()[0] != record['sha256']:
+                    raise RuntimeError('installed persistent configuration differs from the written package')
+            if state.get('capture_mode') != 'synchronized':
+                raise RuntimeError('active capture service is not the formal synchronized deployment')
+            expected_id = 'cv610-' + self.state['identity']['mac'].replace(':', '')
+            if t.run('camera_ctl -c /data/config/camera.conf get device_id').strip() != expected_id:
+                raise RuntimeError('installed device identity differs from the original target')
+            proof = json.loads((self.work / 'configuration-proof.json').read_text())
+            for record in proof['files']:
+                if t.run('sha256sum /' + shlex.quote(record['path'])).split()[0] != record['sha256']:
+                    raise RuntimeError('installed factory calibration/configuration differs from the original target')
+            module_rows = t.run('sha256sum /komod-rt/*.ko').splitlines()
+            module_hashes = {Path(row.split()[1]).name: row.split()[0] for row in module_rows}
+            expected_modules = {row['file']: row['sha256'] for row in manifest['rt_media']['modules']}
+            if module_hashes != expected_modules:
+                raise RuntimeError('installed 42-module suite differs from the matched package')
+            proof_mode = self.provisioning_proof(t, manifest)
+            self.staging(t, self.args.mtd_helper.stat().st_size + 131072)
+            try:
+                TELNET.upload_bytes(t, self.args.mtd_helper.read_bytes(), RAM + '/mtd-preflight')
+                t.run('chmod 700 ' + RAM + '/mtd-preflight')
+                scan = self.scan(t)
+                if scan != self.state['kernel_scan']:
+                    raise RuntimeError('postboot kernel bad-block identity differs from the programmed map')
+                self.kernel_readback(t, self.images() / 'kernel-reference.uImage', scan)
+            finally:
+                t.run('umount ' + RAM)
+            report['provisioning_proof_mode'] = proof_mode
+            report['kernel_readback_verified'] = True
+            report['matched_module_count'] = len(module_hashes)
+            report['mac_transition'] = {'before': self.state['identity']['mac'], 'after': actual['mac'],
+                                        'proof_mode': proof_mode}
+            for address in (self.args.address, MAINTENANCE):
+                if not re.search(r'inet (?:addr:)?' + re.escape(address) + r'(?:\s|$)', report['addresses']):
+                    raise RuntimeError('required deployment/maintenance address is not configured')
+            original_host = self.state.get('source_host')
+            if original_host not in (MAINTENANCE, self.args.address) and re.search(
+                    r'inet (?:addr:)?' + re.escape(original_host) + r'(?:\s|$)', report['addresses']):
+                raise RuntimeError('temporary factory-entry address remains configured after installation')
+            self.l2_verify(MAINTENANCE, actual['mac'])
+            self.l2_verify(self.args.address, actual['mac'])
+            atomic_json(self.work / 'installed.json', report)
+
+    def execute(self, phase):
+        if phase not in PHASES:
+            raise ValueError('unknown phase')
+        entry = {'status': 'running', 'started_ns': time.time_ns()}
+        # A repeated earlier operation invalidates every dependent checkpoint.
+        for dependent in PHASES[PHASES.index(phase) + 1:]:
+            self.state['phases'].pop(dependent, None)
+        self.state['phases'][phase] = entry
+        self.save()
+        try:
+            getattr(self, 'phase_' + phase)()
+        except Exception:
+            entry.update(status='failed', finished_ns=time.time_ns())
+            # No automatic rollback/reboot after any programming or verification
+            # failure. Preserve RAM Telnet and publish only a non-secret marker.
+            self.state['last_failure_phase'] = phase
+            self.save()
+            raise
+        entry.update(status='verified', finished_ns=time.time_ns())
+        self.state['phases'][phase] = entry
+        self.state.pop('last_failure_phase', None)
+        self.save()
+        print(json.dumps({'phase': phase, 'status': 'verified', 'state': str(self.state_path)}), flush=True)
+
+    def run_all(self):
+        phases = list(PHASES)
+        if getattr(self.args, 'resume', False):
+            phases = [phase for phase in phases if self.state['phases'].get(phase, {}).get('status') != 'verified']
+            # A complete run is still checked against live hardware, never
+            # answered merely by reading an earlier success marker.
+            if not phases:
+                phases = ['verify']
+        for phase in phases:
+            self.execute(phase)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--interface', required=True, help='physical host interface used for raw ARP identity verification')
+    parser.add_argument('--host', required=True, help='factory entry IP or auto; maintenance always uses 192.168.1.168')
+    parser.add_argument('--mac', help='optional expected target MAC; mandatory checkpoints bind the observed MAC')
+    parser.add_argument('--port', type=int, default=23)
+    parser.add_argument('--address', default='192.168.50.21', help='new deployment IP, separate from fixed maintenance IP')
+    parser.add_argument('--image', type=Path, help='target-specific directory required by prepare/run; package generated if not present')
+    parser.add_argument('--work-dir', type=Path, required=True)
+    parser.add_argument('--accounts-dir', type=Path, default=ROOT / 'build/early-initramfs/root/etc')
+    parser.add_argument('--kernel-dir', type=Path, help='validated RT build for a new package; target FDT audit is automatic')
+    parser.add_argument('--target-kernel-record', type=Path)
+    parser.add_argument('--configuration-record', type=Path, help='exact configuration-only provenance record bound by the prepared package')
+    parser.add_argument('--runtime-data-root', type=Path, help='exact private runtime config input bound by a prepared package')
+    parser.add_argument('--dt-audit', type=Path, help='explicit reviewed runtime/static FDT semantic compatibility receipt')
+    parser.add_argument('--adopt-staged-dir', type=Path, help='existing private rescue bundle/receipt directory; independently reauthenticated')
+    parser.add_argument('--width', type=int, default=2560)
+    parser.add_argument('--height', type=int, default=1440)
+    parser.add_argument('--fps', type=int, default=30)
+    parser.add_argument('--rt-media-dir', type=Path, default=ROOT / 'build/rt-media-output')
+    parser.add_argument('--watchdog-binary', type=Path, default=ROOT / 'build/early-initramfs/root/sbin/rescue-watchdog')
+    parser.add_argument('--mtd-helper', type=Path, default=ROOT / 'build/arm/mtd-preflight')
+    parser.add_argument('--timeout', type=float, default=1800, help='overall deadline in seconds (default 1800)')
+    parser.add_argument('--resume', action='store_true', help='run from the first unverified checkpoint; live identity/image/mount guards still apply')
+    parser.add_argument('--quiet', action='store_true', help='write phase output to private work-dir log; print only final result')
+    parser.add_argument('--result-json', type=Path, help='write the same final JSON result to this private file')
+    parser.add_argument('phase', choices=[*PHASES, 'run', 'status'])
+    args = parser.parse_args()
+    if args.timeout <= 0 or not 1 <= args.fps <= 30 or args.width <= 0 or args.height <= 0:
+        parser.error('timeout, video size and supported fps must be positive')
+    if args.host != 'auto':
+        ipaddress.IPv4Address(args.host)
+    address = ipaddress.IPv4Address(args.address)
+    if address.is_multicast or address.is_unspecified or address.is_loopback or str(address) == MAINTENANCE:
+        parser.error('--address must be a unicast deployment address distinct from maintenance')
+    os.umask(0o077)
+    installer = None
+    code = 0
+    try:
+        installer = Installer(args)
+        with (installer.work / 'execution.log').open('a') as log:
+            with contextlib.redirect_stdout(log) if args.quiet else contextlib.nullcontext(), \
+                    contextlib.redirect_stderr(log) if args.quiet else contextlib.nullcontext():
+                if args.phase == 'status':
+                    print(json.dumps(installer.state, indent=2))
+                elif args.phase == 'run':
+                    installer.run_all()
+                else:
+                    installer.execute(args.phase)
+        result = {'status': 'verified', 'phase': args.phase, 'state': str(installer.state_path),
+                  'deployment_ip': args.address, 'maintenance_ip': MAINTENANCE,
+                  'original_firmware_backup': 'none_requested_by_user'}
+        if args.phase in ('run', 'verify'):
+            result['installed'] = str(installer.work / 'installed.json')
+            installed = json.loads((installer.work / 'installed.json').read_text())
+            state = installed['status']
+            result.update(new_boot_id=installed['identity']['boot_id'], target_mac=installed['identity']['mac'],
+                          kernel=installed['kernel'], realtime=installed['realtime'],
+                          open_module_count=sum(line.split()[0].startswith('open_') for line in installed['modules'].splitlines()),
+                          video={'width': state['width'], 'height': state['height'], 'fps_target': state['fps_target']},
+                          watchdog_active=state['watchdog_active'], sync_state=state['sync_state'])
+    except Exception as error:
+        code = 1
+        # Remote shell errors can include private file text; the public result
+        # deliberately reports the error class and phase rather than its body.
+        result = {'status': 'failed', 'phase': installer.state.get('last_failure_phase', args.phase) if installer else 'initialization',
+                  'state': str(installer.state_path) if installer else None, 'error_type': type(error).__name__,
+                  'maintenance_ip': MAINTENANCE, 'maintenance_telnet_port': 2323,
+                  'rescue_verified': bool(installer and installer.state['phases'].get('stage', {}).get('status') == 'verified'),
+                  'error_log': str(installer.work / 'error.log') if installer else None,
+                  'action': ('inspect private error log; keep RAM rescue powered; do not reboot after a write failure'
+                             if installer else 'repair private work directory/state; no target action was attempted')}
+        if installer:
+            with (installer.work / 'error.log').open('a') as log:
+                log.write(type(error).__name__ + ': ' + str(error) + '\n')
+    if args.result_json:
+        try:
+            private_directory(args.result_json.parent)
+            atomic_json(args.result_json, result)
+        except Exception as error:
+            code = 1
+            result['result_write_error_type'] = type(error).__name__
+    print(json.dumps(result), flush=True)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

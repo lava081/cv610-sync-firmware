@@ -26,9 +26,9 @@ int main(void)
     char path[]="/tmp/cam-capture-config-XXXXXX";
     int fd=mkstemp(path);assert(fd>=0);close(fd);
     struct cam_config c;config_defaults(&c);
-    assert(!strcmp(c.frame_sync,"off")&&c.ae_auto&&!strcmp(c.external_edge,"rising"));
+    assert(!strcmp(c.frame_sync,"off")&&!c.ae_auto&&!strcmp(c.external_edge,"rising"));
     write_json(path,"");assert(!config_apply_deploy(path,&c));
-    assert(!strcmp(c.frame_sync,"off")&&c.ae_auto);
+    assert(!strcmp(c.frame_sync,"off")&&!c.ae_auto);
     write_json(path,"\"capture\":{\"mode\":\"synchronized\",\"phase_us\":33333,\"tolerance_us\":10,\"gate_unsynced\":true,\"exposure_us\":10000}");
     assert(!config_apply_deploy(path,&c));
     assert(!strcmp(c.frame_sync,"software")&&!c.ae_auto&&c.frame_phase_us==33333&&c.frame_sync_gate);
@@ -71,6 +71,15 @@ int main(void)
     struct cam_config loaded;char error[256];
     assert(!config_save(path,&c));assert(!config_load(path,&loaded,error,sizeof error));
     assert(!strcmp(loaded.frame_sync,"off")&&!loaded.frame_sync_gate&&loaded.fps==2&&!strcmp(loaded.external_edge,"falling"));
+    c.fps=30;
+    write_json(path,"\"capture\":{\"mode\":\"synchronized\",\"exposure_level\":5,\"gain_auto\":true,\"gain_max_q10\":8192}");
+    assert(!config_apply_deploy(path,&c)&&c.exposure_level==5&&c.exposure_us==30000&&c.gain_auto&&c.gain_max_q10==8192);
+    rejected(path,&c,"\"capture\":{\"mode\":\"synchronized\",\"exposure_level\":6}");
+    rejected(path,&c,"\"capture\":{\"mode\":\"synchronized\",\"exposure_level\":3,\"exposure_us\":10000}");
+    rejected(path,&c,"\"capture\":{\"mode\":\"synchronized\",\"exposure_us\":10000,\"exposure_level\":3}");
+    rejected(path,&c,"\"capture\":{\"mode\":\"synchronized\",\"gain_auto\":false}");
+    assert(!config_save(path,&c)&&!config_load(path,&loaded,error,sizeof error));
+    assert(loaded.exposure_level==5&&loaded.exposure_us==30000&&loaded.gain_auto&&loaded.gain_max_q10==8192);
     unlink(path);
     puts("PASS capture config: legacy JSON, synchronized/GPIO-reference/free-running startup settings, edge selection, fixed exposure, strict schema, atomic rejection");
     return 0;

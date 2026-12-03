@@ -10,11 +10,15 @@
 #include <string.h>
 #include <unistd.h>
 
+unsigned config_exposure_level_us(unsigned level) {
+    static const unsigned levels[]={0,1000,3000,10000,20000,30000};
+    return level<sizeof levels/sizeof levels[0]?levels[level]:0;
+}
 void config_defaults(struct cam_config *c) {
     *c=(struct cam_config){.device_id="cv610-camera",.sensor="sc4336p",.codec="h264",
         .interface="eth0",.ip="192.168.1.168",.netmask="255.255.255.0",.gateway="192.168.1.1",
         .width=1920,.height=1080,.fps=30,.bitrate_kbps=6000,.gop=30,.rtsp_port=554,
-        .freeze_timeout_ms=5000,.watchdog=2,.ptp_mode="software",.rc_mode="cbr",.ae_auto=1,.exposure_us=10000,.gain_q10=1024,
+        .freeze_timeout_ms=5000,.watchdog=2,.ptp_mode="software",.rc_mode="cbr",.ae_auto=0,.exposure_us=10000,.exposure_level=3,.gain_auto=1,.gain_max_q10=16384,.digital_gain_max_q10=1024,.isp_gain_max_q10=2048,.gain_q10=1024,
         .awb_auto=1,.wb_r=256,.wb_g=256,.wb_b=256,.drc=1,.denoise=1,.sharpen=1,.brightness=50,.contrast=50,.saturation=50,
         .low_delay=1,.profile=0,.jpeg_quality=80,.capture_pts_assumed=1,.gamma=1,.shading=1,.defect_pixel=1,.ldci=1,
         .frame_sync="off",.external_edge="rising",.frame_tolerance_us=50,.frame_sync_gate=1};
@@ -48,7 +52,11 @@ int config_set(struct cam_config *c,const char *k,const char *v) {
     NUM("gop",gop,1,300) NUM("rtsp_port",rtsp_port,1,65535)
     NUM("ptp_domain",ptp_domain,0UL,127) NUM("freeze_timeout_ms",freeze_timeout_ms,1000,60000)
     NUM("watchdog",watchdog,0UL,2) NUM("mirror",mirror,0UL,1) NUM("flip",flip,0UL,1)
-    NUM("ae_auto",ae_auto,0UL,1) NUM("exposure_us",exposure_us,1,1000000) NUM("gain_q10",gain_q10,1024,262144)
+    if(!strcmp(k,"exposure_level")){if(n>5)return -1;c->exposure_level=n;if(n)c->exposure_us=config_exposure_level_us(n);return 0;}
+    if(!strcmp(k,"exposure_us")){if(!in_range(n,1,1000000))return -1;c->exposure_us=n;c->exposure_level=0;return 0;}
+    NUM("gain_auto",gain_auto,1UL,1) NUM("gain_max_q10",gain_max_q10,1024,16384)
+    NUM("digital_gain_max_q10",digital_gain_max_q10,1024,2048) NUM("isp_gain_max_q10",isp_gain_max_q10,1024,4096)
+    NUM("ae_auto",ae_auto,0UL,1) NUM("gain_q10",gain_q10,1024,262144)
     NUM("awb_auto",awb_auto,0UL,1) NUM("wb_r",wb_r,1,4095) NUM("wb_g",wb_g,1,4095) NUM("wb_b",wb_b,1,4095)
     NUM("drc",drc,0UL,1) NUM("denoise",denoise,0UL,1) NUM("sharpen",sharpen,0UL,1) NUM("dehaze",dehaze,0UL,1)
     NUM("brightness",brightness,0UL,100) NUM("contrast",contrast,0UL,100) NUM("saturation",saturation,0UL,100)
@@ -62,13 +70,35 @@ int config_set(struct cam_config *c,const char *k,const char *v) {
 #undef NUM
     return -1;
 }
+const char *config_keys(void) {
+    return "device_id sensor codec interface ip netmask gateway ptp_mode rc_mode frame_sync external_edge width height fps bitrate_kbps gop rtsp_port ptp_domain freeze_timeout_ms watchdog mirror flip ae_auto exposure_us exposure_level gain_auto gain_max_q10 digital_gain_max_q10 isp_gain_max_q10 gain_q10 awb_auto wb_r wb_g wb_b drc denoise sharpen dehaze brightness contrast saturation low_delay profile jpeg_quality capture_pts_assumed wdr gamma shading defect_pixel ldci frame_phase_us frame_tolerance_us frame_sync_gate";
+}
+const char *config_writable_keys(void) {
+    /* gain_auto is policy, gain_q10 is a retained legacy value, not a manual
+     * runtime gain control. Both remain readable for compatibility. */
+    return "device_id sensor codec interface ip netmask gateway ptp_mode rc_mode frame_sync external_edge width height fps bitrate_kbps gop rtsp_port ptp_domain freeze_timeout_ms watchdog mirror flip ae_auto exposure_us exposure_level gain_max_q10 digital_gain_max_q10 isp_gain_max_q10 awb_auto wb_r wb_g wb_b drc denoise sharpen dehaze brightness contrast saturation low_delay profile jpeg_quality capture_pts_assumed wdr gamma shading defect_pixel ldci frame_phase_us frame_tolerance_us frame_sync_gate";
+}
+int config_get(const struct cam_config *c,const char *key,char *out,size_t cap) {
+#define STR(F) if(!strcmp(key,#F))return snprintf(out,cap,"%s",c->F)>=(int)cap?-1:0;
+    STR(device_id) STR(sensor) STR(codec) STR(interface) STR(ip) STR(netmask) STR(gateway) STR(ptp_mode) STR(rc_mode) STR(frame_sync) STR(external_edge)
+#undef STR
+#define NUM(F) if(!strcmp(key,#F))return snprintf(out,cap,"%u",c->F)>=(int)cap?-1:0;
+    NUM(width) NUM(height) NUM(fps) NUM(bitrate_kbps) NUM(gop) NUM(rtsp_port) NUM(ptp_domain) NUM(freeze_timeout_ms) NUM(watchdog) NUM(mirror) NUM(flip)
+    NUM(ae_auto) NUM(exposure_us) NUM(exposure_level) NUM(gain_auto) NUM(gain_max_q10) NUM(digital_gain_max_q10) NUM(isp_gain_max_q10) NUM(gain_q10)
+    NUM(awb_auto) NUM(wb_r) NUM(wb_g) NUM(wb_b) NUM(drc) NUM(denoise) NUM(sharpen) NUM(dehaze) NUM(brightness) NUM(contrast) NUM(saturation)
+    NUM(low_delay) NUM(profile) NUM(jpeg_quality) NUM(capture_pts_assumed) NUM(wdr) NUM(gamma) NUM(shading) NUM(defect_pixel) NUM(ldci)
+    NUM(frame_phase_us) NUM(frame_tolerance_us) NUM(frame_sync_gate)
+#undef NUM
+    return -1;
+}
 static char *trim(char *s) {
     while(isspace((unsigned char)*s)) s++;
     char *e=s+strlen(s); while(e>s && isspace((unsigned char)e[-1])) *--e=0;
     return s;
 }
 int config_validate(const struct cam_config *c){
-    if(!c->fps||c->fps>30||(c->width&1)||(c->height&1)||
+    if(!in_range(c->gain_max_q10,1024,16384)||!in_range(c->digital_gain_max_q10,1024,2048)||!in_range(c->isp_gain_max_q10,1024,4096)||c->gain_auto!=1||c->exposure_level>5||(c->exposure_level&&c->exposure_us!=config_exposure_level_us(c->exposure_level))||
+       !c->fps||c->fps>30||(c->width&1)||(c->height&1)||
        (strcmp(c->external_edge,"rising")&&strcmp(c->external_edge,"falling"))||
        (!c->ae_auto&&c->exposure_us>1000000/c->fps)||
        (c->wdr&&strcmp(c->sensor,"sc450ai")&&strcmp(c->sensor,"sc500ai")))return -1;
@@ -108,7 +138,7 @@ int config_save(const char *path,const struct cam_config *c) {
     OUT(width);OUT(height);OUT(fps);OUT(bitrate_kbps);OUT(gop);OUT(rtsp_port);OUT(ptp_domain);
     OUT(freeze_timeout_ms);OUT(watchdog);OUT(mirror);OUT(flip);
     fprintf(f,"ptp_mode=%s\nrc_mode=%s\n",c->ptp_mode,c->rc_mode);
-    OUT(ae_auto);OUT(exposure_us);OUT(gain_q10);OUT(awb_auto);OUT(wb_r);OUT(wb_g);OUT(wb_b);
+    OUT(ae_auto);OUT(exposure_us);OUT(exposure_level);OUT(gain_auto);OUT(gain_max_q10);OUT(digital_gain_max_q10);OUT(isp_gain_max_q10);OUT(gain_q10);OUT(awb_auto);OUT(wb_r);OUT(wb_g);OUT(wb_b);
     OUT(drc);OUT(denoise);OUT(sharpen);OUT(dehaze);OUT(brightness);OUT(contrast);OUT(saturation);
     OUT(low_delay);OUT(profile);OUT(jpeg_quality);OUT(capture_pts_assumed);
     OUT(wdr);OUT(gamma);OUT(shading);OUT(defect_pixel);OUT(ldci);

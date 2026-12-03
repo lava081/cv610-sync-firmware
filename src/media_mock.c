@@ -48,4 +48,4 @@ const char *media_name(void){return "MOCK_TEST_ONLY";}
 int media_apply(struct media *m,const struct cam_config *c){m->config=*c;m->fps=c->fps;return 0;}
 int media_set_capture_rate(struct media *m,double fps){if(fps<2.5||fps>30)return -1;m->fps=45000.0/(unsigned)(45000.0/fps);return 0;}
 int media_command(struct media *m,const char *cmd){if(!strcmp(cmd,"idr"))return 0;if(!strcmp(cmd,"snapshot")){m->health.snapshot_state=2;return 0;}if(!strcmp(cmd,"raw")){m->health.raw_state=2;return 0;}return -1;}
-void media_health(struct media *m,struct media_health *h){*h=m->health;h->sensor_ok=h->isp_ok=1;h->exposure_us=m->config.exposure_us;h->gain_q10=m->config.gain_q10;h->color_temp=5000;}
+void media_health(struct media *m,struct media_health *h){*h=m->health;h->sensor_ok=h->isp_ok=1;h->exposure_us=m->config.exposure_us;h->gain_q10=m->config.gain_q10;h->digital_gain_q10=h->isp_gain_q10=1024;h->color_temp=5000;}
