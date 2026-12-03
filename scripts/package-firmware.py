@@ -453,7 +453,9 @@ def main():
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                 'git_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
                 'factory_ip': '192.168.1.168', 'telnet_port': 23, 'factory_configuration_modified': False,
-                'deployment_ip_default': json.loads((ROOT / 'deploy.json').read_text())['network']['ip'],
+                'deployment_template_ip_default': json.loads((ROOT / 'deploy.json').read_text())['network']['ip'],
+                'deployment_ip_default': (runtime_data['deployment_ip'] if runtime_data else
+                                          json.loads((ROOT / 'deploy.json').read_text())['network']['ip']),
                 'deployment_config_runtime': True,
                 'flash': {**geometry, 'model_policy': 'read-mtd-ubi-geometry', 'capacity_bytes': flash_bytes,
                           'image_contains_oob': False, 'nand_ecc_owner': 'target-kernel-driver',
