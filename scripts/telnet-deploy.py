@@ -200,7 +200,7 @@ def deploy(t, args):
     if args.destination:
         if not re.fullmatch(r'/[A-Za-z0-9/_.-]+', args.destination):
             raise SystemExit('invalid persistent destination')
-        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev4')
+        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev5')
         print(result)
 
 

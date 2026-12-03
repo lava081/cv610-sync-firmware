@@ -14,7 +14,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from kernel_abi import kernel_image_identity, validate_factory_modules, module_vermagic
+from kernel_abi import kernel_image_identity, module_vermagic
 
 
 def run(*args):
@@ -69,6 +69,10 @@ def validate_rt_drivers(source, identity, drivers):
     """Require actual matching RT objects, kernel inputs and strong-symbol closure."""
     if identity['kernel_release'] != '5.10.221-rt113':
         raise ValueError('RT driver mode requires the pinned RT kernel release')
+    if ' preempt_rt ' not in identity.get('module_vermagic', ''):
+        raise ValueError('Actual kernel vermagic is missing preempt_rt')
+    if 'CONFIG_PREEMPT_RT=y' not in (source / '.config').read_text().splitlines():
+        raise ValueError('Effective kernel configuration does not select PREEMPT_RT')
     metadata = json.loads((drivers / 'identity.json').read_text())
     checks = {'kernel_config_sha256': source / '.config', 'kernel_vmlinux_sha256': source / 'vmlinux',
               'kernel_exports_sha256': source / 'vmlinux.symvers'}
@@ -106,11 +110,9 @@ def validate_rt_drivers(source, identity, drivers):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--factory-fit', type=Path, required=True)
-    p.add_argument('--kernel-dir', type=Path, default=Path('build/kernel-built'))
+    p.add_argument('--kernel-dir', type=Path, default=Path('build/kernel-rt-built'))
     p.add_argument('--output-dir', type=Path, required=True)
-    p.add_argument('--factory-modules', type=Path, default=Path('rootfs/komod'))
-    p.add_argument('--module-list', type=Path, default=Path('board/hi3516cv610/modules.list'))
-    p.add_argument('--rt-drivers', type=Path, help='Matching RT driver artifact root, including identity and staging')
+    p.add_argument('--rt-drivers', type=Path, required=True, help='Matching RT driver artifact root, including identity and staging')
     args = p.parse_args()
     source = args.kernel_dir.resolve()
     output = args.output_dir.resolve()
@@ -121,13 +123,9 @@ def main():
     fit_layout(factory)
     fit_layout(fit)
     identity = kernel_image_identity(fit)
-    driver_proof = None
-    if args.rt_drivers:
-        driver_proof = validate_rt_drivers(source, identity, args.rt_drivers.resolve())
-    else:
-        validate_factory_modules(identity, args.factory_modules, args.module_list)
-        if identity['kernel_release'] != '5.10.221':
-            p.error('RT repack requires explicit matching --rt-drivers inputs')
+    if not (source / 'initramfs-identity.json').is_file() or not (source / 'initramfs.cpio').is_file():
+        p.error('Authenticated early-rescue input and receipt are required')
+    driver_proof = validate_rt_drivers(source, identity, args.rt_drivers.resolve())
     with tempfile.TemporaryDirectory(prefix='cam-board-fit-') as scratch:
         work = Path(scratch)
         dtb = work / 'board.dtb'
@@ -138,8 +136,7 @@ def main():
             p.error('Factory DTB does not identify Hi3516CV610')
         appended = replace_appended_dtb(zimage, dtb)
         template = Path('board/hi3516cv610/kernel.its').read_text()
-        if driver_proof:
-            template = template.replace('CV610 Linux kernel', 'CV610 PREEMPT_RT board kernel')
+        template = template.replace('CV610 Linux kernel', 'CV610 PREEMPT_RT board kernel')
         its = template
         its = its.replace('arch/arm/boot/dts/hi3516cv610-demb.dtb', 'board.dtb').replace('arch/arm/boot/zImage', 'zImage')
         (work / 'kernel.its').write_text(its)
@@ -148,12 +145,10 @@ def main():
         built = kernel_image_identity(work / 'uImage')
         if built['module_vermagic'] != identity['module_vermagic']:
             raise ValueError('Repacking changed the actual kernel ABI')
-        if not driver_proof:
-            validate_factory_modules(built, args.factory_modules, args.module_list)
         output.mkdir(parents=True, exist_ok=True)
         # Copy the existing effective build configuration and patch receipts;
         # only the supplied DTB and FIT envelope differ from that build.
-        for name in ['.config', 'kernel-patches.SHA256SUMS', 'kernel-base-commit', 'initramfs-identity.json', 'rescue-busybox.config', 'initramfs.cpio', 'vmlinux', 'System.map', 'vmlinux.symvers', 'Module.symvers']:
+        for name in ['.config', 'kernel-patches.SHA256SUMS', 'kernel-base-commit', 'initramfs-identity.json', 'rescue-busybox.config', 'initramfs.cpio', 'vmlinux', 'System.map', 'vmlinux.symvers', 'Module.symvers', 'kernel-build-identity.json']:
             if (source / name).is_file():
                 shutil.copy2(source / name, output / name)
         if (source / 'kernel-patches').is_dir():
@@ -175,17 +170,15 @@ def main():
                    'dtb_source': 'private_factory_fit', 'kernel_identity': built,
                    'appended_dtb': appended, 'flash_written': False,
                    'reproduction': 'Run this entry with the recorded factory FIT and matching kernel build.'}
-        if driver_proof:
-            receipt['rt_driver_validation'] = driver_proof
+        receipt['rt_driver_validation'] = driver_proof
         (output / 'board-fit-identity.json').write_text(json.dumps(receipt, indent=2) + '\n')
         # Verify the packed payload, rather than only the input files.
         verify = work / 'verify.dtb'
         run('dumpimage', '-T', 'flat_dt', '-p', '0', '-o', verify, output / 'uImage')
         if sha(verify) != receipt['dtb_sha256']:
             raise ValueError('Repacked external DTB differs from the supplied factory DTB')
-        if (output / 'initramfs-identity.json').is_file():
-            subprocess.run(['python3', 'scripts/verify-early-initramfs.py', '--kernel', str(output / 'uImage'),
-                            '--receipt', str(output / 'initramfs-identity.json'), '--output', str(output / 'initramfs-fit-verification.json')], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['python3', 'scripts/verify-early-initramfs.py', '--kernel', str(output / 'uImage'),
+                        '--receipt', str(output / 'initramfs-identity.json'), '--output', str(output / 'initramfs-fit-verification.json')], check=True, stdout=subprocess.DEVNULL)
         print(json.dumps(receipt))
 
 

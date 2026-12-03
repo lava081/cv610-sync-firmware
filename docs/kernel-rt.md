@@ -1,70 +1,49 @@
-# PREEMPT_RT 内核构建
+# RT 内核与配套驱动构建
+
+工程仅构建固定 CV610 BSP 的 Linux `5.10.221-rt113`，使用 `CONFIG_PREEMPT_RT`、IRQ 线程化、高分辨率定时器、1000 Hz 和 idle tick 抑制。有效配置集中在 `configs/kernel-rt.fragment`；厂商 BSP defconfig 是硬件基线输入。
+
+## 内核、设备树与维护环境
+
+先取得锁定源码和交叉编译器，再提供私有原厂 FIT 及原厂账户目录：
 
 ```sh
-make kernel-rt
-# 或 bash scripts/build-kernel.sh --rt
-```
-
-RT 构建使用固定 CV610 BSP 和 kernel.org 的 5.10.221-rt113 补丁，保留厂商的启动日志控制，并启用 `CONFIG_PREEMPT_RT`、强制 IRQ 线程化、高分辨率定时器、1000 Hz 和 idle tick 抑制。它是上游 PREEMPT_RT 的平台适配版本。普通内核仍通过 `make kernel` 构建，两种配置互斥，构建过程串行保护同一个外部源码目录。
-
-输出目录为 `build/kernel-rt/`，含 FIT `uImage`、有效 `.config`、内核版本、基线提交和补丁 SHA256。普通内核输出 `build/kernel-built/` 保持独立。构建只修改被忽略的依赖工作目录，退出时反向恢复自身应用的补丁。
-
-原厂非抢占 MPP 模块与 RT 内核的 `vermagic` 不同，RT 还改变 `spinlock_t` 等锁的实现和执行上下文。需要匹配 RT 内核重新构建并适配 MPP/OSAL/ISP/VI 等模块；修改版本字符串或强制加载不能解决 ABI 与锁语义差异。因此 RT 内核不能和保留的普通内核模块直接组成相机固件。[独立媒体模块构建路线](rt-media.md) 通过重编 OSAL、驱动源码和媒体核心封装，链接固定版本的厂商核心对象，提供配套实验套件；它需要单独核实运行行为与组件许可。入口为 `make rt-media-experimental`，不参与默认构建。普通 Rootfs 默认仍使用普通内核，不自动加入 RT 镜像。[Linux 锁类型说明](https://docs.kernel.org/locking/locktypes.html)
-
-PREEMPT_RT 通过使更多 IRQ 和内核路径可抢占，能够为降低负载下的调度尾延迟提供条件；实际结果还受驱动临界区、CPU负载、IRQ与应用优先级影响。它不会增加 MAC/PHY 硬件时间戳，也不会消除 Sensor 的逐行扫描、帧周期量化或 PTP 链路不对称误差。[Linux 实时内核说明](https://docs.kernel.org/core-api/real-time/differences.html)
-
-对比应在相同硬件、负载、采集配置和调度参数下进行，分别记录调度探针、GPIO事件延迟和多机曝光时差。`camera_latency` 可以输出调度延迟分布，例如 `camera_latency -n 100000 -i 1000 -p 50`；它不是曝光时差测量工具。选择最终内核应同时检查视频连续性、CPU/内存开销及最大延迟。
-
-内核与 RT 补丁按 GPL-2.0 提供。对外提供镜像时应同时提供固定基线源码、全部已应用补丁、有效配置及构建脚本；主机侧源码归档不写入 Flash。[上游 rt113 补丁](https://cdn.kernel.org/pub/linux/kernel/projects/rt/5.10/older/patch-5.10.221-rt113.patch.xz)
-
-## 同时内嵌认证维护环境与板级设备树
-
-RT 可以使用与普通内核相同的维护架构和私有账户输入，但每个变体必须记录其实际 CPIO 和配置身份，不能用普通内核的记录替代。构建示例：
-
-```sh
+python3 scripts/fetch-deps.py --kernel
 bash scripts/build-rescue-busybox.sh
 python3 scripts/build-early-initramfs.py \
-  --accounts-dir /absolute/private-backup/rootfs/etc \
-  --output-dir build/early-initramfs-rt
-bash scripts/build-kernel.sh --rt \
-  --early-initramfs build/early-initramfs-rt/initramfs.cpio
+  --accounts-dir /absolute/private-backup/rootfs/etc
+bash scripts/build-kernel.sh \
+  --factory-fit /absolute/private-backup/factory-kernel.bin
 ```
 
-输出为独立的 `build/kernel-rt-early/`。外置模块需要仍保留已应用 RT 补丁的完整源码和生成头；内核构建脚本退出后会恢复共享源码的补丁，因此不能仅把该共享目录视为匹配的模块编译树。可建立独立源码工作树，并使用内核输出中的有效配置：
+内核默认使用 `build/early-initramfs/initramfs.cpio`，可通过 `--early-initramfs` 或 `EARLY_INITRAMFS` 指定另一份已核验输入。原厂 FIT 必须通过 `--factory-fit` 或 `FACTORY_KERNEL_FIT` 提供。工具读取该 FIT 的板级 DTB，核对 SoC、加载地址和格式，处理实际存在的附加 DTB；不会用通用 DEMO 板的外围设备启停配置替代实机配置。
+
+输出 `build/kernel-rt-built/` 包含 RT FIT、有效配置、vmlinux、真实导出表、CPIO、设备树、补丁及 SHA256 身份。构建串行保护共享 BSP，退出时恢复自身应用的源码补丁。此共享源码退出后的状态不能当作已准备好的外置模块编译树。
+
+## 配套媒体模块与最终封装
 
 ```sh
-# 新工作树只需建立一次；输入基线由内核构建回执固定。
-git -C third_party/linux-cv610 worktree add --detach \
-  "$PWD/build/rt-media-kernel" "$(cat build/kernel-rt-early/kernel-base-commit)"
-for patch in "$PWD"/board/hi3516cv610/patches/linux/*.patch \
-             "$PWD"/board/hi3516cv610/patches/linux-rt/*.patch; do
-  git -C build/rt-media-kernel apply "$patch"
-done
-cp build/kernel-rt-early/.config build/rt-media-kernel/.config
-RT_KERNEL_ROOT="$PWD/build/rt-media-kernel" \
-RT_MEDIA_OUTPUT="$PWD/artifacts/rt-board-candidate/rt-drivers" \
-  bash scripts/build-rt-media.sh
+bash scripts/build-rt-media.sh
 python3 scripts/repack-board-kernel.py \
   --factory-fit /absolute/private-backup/factory-kernel.bin \
-  --kernel-dir build/kernel-rt-early \
-  --rt-drivers artifacts/rt-board-candidate/rt-drivers \
+  --rt-drivers build/rt-media-output \
   --output-dir build/kernel-rt-board
 ```
 
-`--rt-drivers` 是显式启用 RT 重封装的校验输入。它要求实际模块的 SHA256 和完整 vermagic 匹配，并核对模块构建使用的配置、vmlinux、内核导出表及严格 modpost 记录；还会从实际 ELF 重新检查强符号闭包。只有版本号相同不足以通过验证。普通重封装继续校验原厂模块，不能自动接受 RT 套件。
+模块构建在独立源码树中使用内核的有效配置、源码基线和补丁。`RT_BASE_KERNEL_DIR` 可指定内核输出目录；显式 `RT_KERNEL_ROOT` 必须指向仍保留全部补丁、生成头与真实导出表的匹配 RT 树。`RT_MEDIA_OUTPUT` 可配置模块输出，默认 `build/rt-media-output`，不会与最终固件目录重叠。源码与组件边界见[媒体驱动说明](rt-media.md)。
 
-板级设备树、私有认证 CPIO、内核配置和补丁摘要随各自制品保存。部署时还需要与模块内部名称、参数和可用组件一致的独立 RT Rootfs 加载器，不能把 `open_*` 与原厂 `ot_*` 混装，也不能把普通模块补进 RT 套件。维护协议走明确的 ioctl 启用、禁用和状态确认，不依赖不同版本 watchdog 的 write/magic-close 广告。设备上的运行验证必须先完成普通内核，再单独验证 RT 变体；尺寸与坏块预算对每个实际 FIT 重新核对。
+最终重封装强制提供配套驱动，校验实际模块 SHA256、完整 vermagic、内核配置、vmlinux、导出表和严格 modpost 证据，并重新检查 ELF 强符号闭包。它拒绝没有编译出 `preempt_rt` 标记的内核。版本字符串相同不能代替这些检查。
 
-构造完整的独立 RT Rootfs/内核制品时，应使用匹配套件和已保留的普通制品作为恢复输入：
+## 完整 RT 制品
 
 ```sh
-python3 scripts/package-firmware.py --variant rt \
+python3 scripts/package-firmware.py \
   --kernel-dir build/kernel-rt-board \
-  --rt-media-dir artifacts/rt-board-candidate/rt-drivers \
-  --normal-artifacts artifacts/cam-0.1.0-dev4 \
+  --rt-media-dir build/rt-media-output \
   --factory-root /absolute/private-backup/rootfs \
   --factory-backup-record /absolute/private-backup/rootfs.tar.gz \
   --geometry-from /absolute/private-backup/mtd-ubi-probe.json --ubi-device ubi0
 ```
 
-几何探测必须来自将要刷写的设备，不能仅按 Flash 商品型号选择 OOB/ECC。RT 输出使用独立目录，不覆盖普通制品；备份输入、早期维护环境和完整刷写步骤见[部署说明](deployment.md)与[板级内核说明](kernel-board.md)。这些构建命令不执行设备刷写。
+几何必须来自目标设备，不能仅按 Flash 商品型号推断 OOB/ECC。有效配置、全部补丁、固定基线源码及构建入口应随对应制品保留；认证账户和设备派生输入单独私有保存。内核与 RT 补丁按其 GPL-2.0 条款提供。构建工具不执行设备刷写；维护、容量及恢复约束见[板级内核说明](kernel-board.md)和[部署说明](deployment.md)。
+
+PREEMPT_RT 能降低部分调度尾延迟，但不会增加 MAC/PHY 硬件时间戳，也不能消除 Sensor 扫描时间、帧周期量化或 PTP 链路不对称。调度延迟、视频连续性和多机采集时差需要分别测量。[Linux 实时语义](https://docs.kernel.org/core-api/real-time/differences.html)、[锁类型说明](https://docs.kernel.org/locking/locktypes.html)

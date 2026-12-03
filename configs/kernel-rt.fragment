@@ -1,11 +1,32 @@
+# Kernel facilities used by the camera service. Hardware timestamping still
+# requires a MAC/PHY driver; enabling PTP infrastructure does not create one.
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_MTD_UBI=y
+CONFIG_UBIFS_FS=y
+CONFIG_JFFS2_FS=y
+CONFIG_WATCHDOG=y
+# Applied source patches must not add a Git-derived '+' to the module ABI.
+CONFIG_LOCALVERSION=""
+# CONFIG_LOCALVERSION_AUTO is not set
+
 # PREEMPT_RT changes the kernel/module locking ABI; use matching RT-built modules.
 CONFIG_EXPERT=y
 # CONFIG_PREEMPT_NONE is not set
 # CONFIG_PREEMPT_VOLUNTARY is not set
 # CONFIG_PREEMPT is not set
 CONFIG_PREEMPT_RT=y
-CONFIG_HIGH_RES_TIMERS=y
 CONFIG_HZ_1000=y
 CONFIG_NO_HZ_IDLE=y
 # CONFIG_HZ_PERIODIC is not set
 # CONFIG_DEBUG_PREEMPT is not set
+
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_INITRAMFS_COMPRESSION_GZIP=y

@@ -9,18 +9,8 @@ for process in sample_venc sample_uvc sample_kol camera_service; do
         exit 1
     fi
 done
-case "$(uname -r)" in
-    5.10.221)
-        for module in ot_sys ot_vi ot_isp ot_vpss ot_venc ot_h264e ot_mipi_rx; do
-            [ -d "/sys/module/$module" ] || { echo "Missing factory MPP module $module" >&2; exit 1; }
-        done
-        [ ! -d /sys/module/open_venc ] || { echo 'Mixed module stacks rejected' >&2; exit 1; }
-        ;;
-    5.10.221-rt113)
-        camera-media-ready || { echo 'Initialize the verified RT media stack first' >&2; exit 1; }
-        ;;
-    *) echo 'Unsupported kernel ABI; refusing MPP application startup' >&2; exit 1;;
-esac
+[ "$(uname -r)" = 5.10.221-rt113 ] || { echo 'RT kernel 5.10.221-rt113 required' >&2; exit 1; }
+camera-media-ready || { echo 'Initialize the verified RT media stack first' >&2; exit 1; }
 mkdir -p /run/camera-app
 export PATH="$PWD/bin:$PATH"
 camera_ctl -c ./camera.conf apply-deploy ./deploy.json

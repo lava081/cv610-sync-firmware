@@ -1,6 +1,6 @@
 # CV610 Camera
 
-Hi3516CV610 单摄像头应用与 Rootfs 工程。应用使用 MPP 完成 Sensor、ISP、VPSS、H.264/H.265 编码，通过 RTSP/RTP/RTCP 输出视频，并提供配置、逐帧元数据和本机诊断接口。
+Hi3516CV610 单摄像头应用与 Rootfs 工程，当前唯一固件目标为 Linux 5.10.221-rt113 PREEMPT_RT 及其配套重编媒体驱动。应用使用 MPP 完成 Sensor、ISP、VPSS、H.264/H.265 编码，通过 RTSP/RTP/RTCP 输出视频，并提供配置、逐帧元数据和本机诊断接口。
 
 ## 构建
 
@@ -19,11 +19,11 @@ make firmware
 
 默认工具链路径为 `gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc`，可用 `TOOLCHAIN`、`CAM_TOOLCHAIN` 修改。MPP 示例依赖固定在 [dependencies.lock.json](configs/dependencies.lock.json) 中；可用 `SDK` 指定与设备驱动匹配的 SDK。更换 SDK 后需清理 `build/sdk/` 并重新构建应用。
 
-固件打包可用 `--factory-root` 指定私有实机完整根文件系统备份（默认 `rootfs/`），精确保留账号，并把原厂 `/etc`、小型 `/root` 文本、配置与标定文件保存到非执行私有目录 `/data/factory/<清单SHA256>/`。无线校准和配置保留原路径，额外 ISP/Sensor 调参可通过 `--factory-runtime-path` 指定；原厂服务不参与启动。必需模块逐项与已验证的 `rootfs/komod/` 比较，不一致拒绝打包；不会修改输入目录。输出位于 `artifacts/cam-0.1.0-dev4/`。打包硬限制为 128 MiB 主数据区，依据 MTD/UBI 几何适配 Flash，镜像不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
+固件打包可用 `--factory-root` 指定私有实机完整根文件系统备份（默认 `rootfs/`），精确保留账号，并把原厂 `/etc`、小型 `/root` 文本、配置与标定文件保存到非执行私有目录 `/data/factory/<清单SHA256>/`。无线校准和配置保留原路径，额外 ISP/Sensor 调参可通过 `--factory-runtime-path` 指定；原厂服务不参与启动。运行模块仅使用与实际 RT 内核构建身份匹配的重编套件，逐项核对名称、依赖、参数和 SHA256；不会修改原厂输入目录。输出位于 `artifacts/cam-0.1.0-dev5-rt/`。打包硬限制为 128 MiB 主数据区，依据 MTD/UBI 几何适配 Flash，镜像不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
 
-`make kernel` 从固定 CV610 BSP 源码构建普通 Linux 5.10.221、DTB 和 FIT，启用内嵌配置查询，并为 hleth 驱动补齐软件发送时间戳。打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。
+`make kernel` 构建固定 CV610 BSP 加 PREEMPT_RT 的 Linux 5.10.221-rt113、DTB 和 FIT；`make kernel-rt` 为同一 RT 构建入口。内核启用内嵌配置查询，并为 hleth 驱动补齐软件发送时间戳。媒体模块必须针对该内核及其实际导出符号重编，不能搭配原厂内核模块。构建和模块要求见 [RT 内核说明](docs/kernel-rt.md) 与 [媒体模块源码重编路线](docs/rt-media.md)。
 
-可选 `make kernel-rt` 构建 PREEMPT_RT 内核。RT 需要重新构建并适配媒体驱动，不能直接搭配原厂普通内核模块；可用 `make rt-media-experimental` 走独立的 [媒体模块源码重编路线](docs/rt-media.md)，生成需单独验证及核实许可的实验套件。构建与模块要求见 [RT 内核说明](docs/kernel-rt.md)。默认相机固件使用普通内核。
+打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。原厂完整备份用于数据保全与恢复，不作为本工程的另一发布目标。
 
 ## 运行时部署配置
 
@@ -40,6 +40,8 @@ sh board-run.sh
 部署工具通过 Telnet 单独传输当前 JSON；`target.factory_ip` 用于连接原厂设备，`network.ip` 用于应用部署后的访问地址。完整用法见 [部署接口](docs/deployment.md) 和 [应用接口](docs/interfaces.md)。
 
 `capture.mode` 默认 `synchronized`，在共同 UTC 帧网格上控制 Sensor 周期；选择 `external` 时，使用板上 J10 PIN4（GPIO1_4）的周期脉冲作为相位参考，Sensor 持续采集并由软件调整帧周期追锁。参考输入采用 0V/3.3V CMOS 电平，与 J10 PIN5 共地；`capture.trigger_edge` 可选上升沿或下降沿。模式、边沿和固定曝光参数在下次启动服务时生效，无需编译或重新打包。接线与输入资源要求见 [GPIO 外参考接口](docs/external-trigger.md)，时间定义与精度边界见 [多机采集时间](docs/frame-timing.md)。
+
+诊断默认启用：独立记录进程按 boot ID 保留有界复位证据，配置和导出见 [复位诊断](docs/diagnostics.md)。
 
 ## 许可证
 

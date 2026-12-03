@@ -28,6 +28,24 @@ class RuntimeImport(unittest.TestCase):
     def validate(self,conf,deploy):
         subprocess.run([str(ROOT/'build/host/camera_service'),'-c',str(conf),'--deploy',str(deploy),'--check-config'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     def apply(self):return preserve_runtime(self.data,self.stage,self.validate)
+    def validate_diagnostics(self, path):
+        subprocess.run([str(ROOT/'build/host/camera_diagnostics'),'--check-config',str(path)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    def test_optional_diagnostics_config_uses_candidate_parser(self):
+        source=self.data/'config/diagnostics.conf'
+        source.write_bytes((ROOT/'board/hi3516cv610/overlay/etc/camera/diagnostics.conf').read_bytes())
+        report=preserve_runtime(self.data,self.stage,self.validate,validate_diagnostics=self.validate_diagnostics)
+        self.assertEqual(source.read_bytes(),(self.stage/'data/config/diagnostics.conf').read_bytes())
+        self.assertIn('config/diagnostics.conf',report['active_files'])
+        self.assertNotIn('config/diagnostics.conf',report['omitted_paths'])
+    def test_diagnostics_config_without_validator_rejected(self):
+        (self.data/'config/diagnostics.conf').write_text('enabled=1\n')
+        with self.assertRaisesRegex(ValueError,'exact candidate parser'):self.apply()
+        self.assertFalse((self.stage/'data/config').exists())
+    def test_invalid_diagnostics_budget_rejected_before_copy(self):
+        (self.data/'config/diagnostics.conf').write_text('budget_kib=4097\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            preserve_runtime(self.data,self.stage,self.validate,validate_diagnostics=self.validate_diagnostics)
+        self.assertFalse((self.stage/'data/config').exists())
     def test_settings_migrated_only_without_factory_override(self):
         report=self.apply()
         self.assertEqual(report['deployment_ip'],'192.168.50.22')

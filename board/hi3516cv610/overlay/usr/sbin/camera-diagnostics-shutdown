@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Acknowledgement follows append+fdatasync+directory fsync. No WD operations.
+camera_diagnostics shutdown || logger -t camera 'W_DIAGNOSTICS_SHUTDOWN: no durable planned marker confirmed'
+exit 0

@@ -1,5 +1,7 @@
 # 构建产物与 Telnet 部署
 
+当前固件仅支持 Linux 5.10.221-rt113 PREEMPT_RT 与对应重编媒体模块。原厂备份用于配置迁移与恢复。
+
 部署地址从独立 `deploy.json` 读取，修改后无需编译和重新打包。Telnet 连接参数属于 `target`，应用地址属于 `network`。
 
 ```sh
@@ -7,10 +9,10 @@
 python3 scripts/telnet-deploy.py --config deploy.json probe
 
 # 经同一 Telnet 连接传输应用，SHA256 校验后解压到 RAM
-python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev4/camera-app.tar.gz
+python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev5-rt/camera-app.tar.gz
 
 # 指定已存在的持久化挂载目录，将应用安装到其中的 camera/releases/
-python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev4/camera-app.tar.gz --destination /VERIFIED_MOUNT
+python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0-dev5-rt/camera-app.tar.gz --destination /VERIFIED_MOUNT
 ```
 
 密码优先从本地 `CAM_TELNET_PASSWORD` 环境变量读取；未设置时，工具可以读取私有原厂输入中的登录线索。密码不打印、不提交。原厂输入缺失时需要通过环境变量提供。
@@ -59,7 +61,7 @@ python3 scripts/package-firmware.py --geometry-from build/board/target.json --ub
 
 ```sh
 # 默认只核对目标、几何、容量、挂载状态和 SHA256
-python3 scripts/telnet-deploy.py --config deploy.json flash-rootfs artifacts/cam-0.1.0-dev4/rootfs.ubifs --volume /dev/ubiN_M
+python3 scripts/telnet-deploy.py --config deploy.json flash-rootfs artifacts/cam-0.1.0-dev5-rt/rootfs.ubifs --volume /dev/ubiN_M
 # 确认具体目标后，添加 --write 执行卷更新
 ```
 
@@ -78,15 +80,15 @@ legal-info 中的对应源码和许可证保存在主机，不写入 Flash，也
 python3 scripts/package-firmware.py \
   --factory-root /private/complete-factory-root \
   --factory-backup-record /private/full-backup-manifest.json \
-  --kernel-dir build/kernel-board \
+  --kernel-dir build/kernel-rt-board \
   --geometry-from build/board/target.json --ubi-device ubi0
 ```
 
-`--factory-root` 默认为外部 `rootfs/`；`--kernel-dir` 默认为 `build/kernel-built`，上面的显式目录用于经过目标板设备树核对的内核。备份证明文件可选，打包器核算其实际 SHA256；该哈希本身不代替事先验证备份完整性。
+`--factory-root` 默认为外部 `rootfs/`；`--kernel-dir` 默认为 `build/kernel-rt-board`，上面的显式目录用于经过目标板设备树核对的内核。备份证明文件可选，打包器核算其实际 SHA256；该哈希本身不代替事先验证备份完整性。
 
 所有原厂 `/etc` 普通文件和小于等于 1 MiB 的 `/root` 文本（含原厂脚本、版本），以及各目录中的配置格式和可识别标定数据，保存到 `/data/factory/<来源清单SHA256>/files/`，目录权限 0700、文件权限 0600。符号链接和特殊节点仅在清单中记录，避免执行或越出快照目录。`inventory.json` 记录完整输入文件清单及 SHA256、原模式、链接目标、已迁移和未迁移项；大型媒体、模型和可执行样例仍保留在主机备份中，不占用目标 Flash。配置格式包括 cfg/conf/ini/json/xml/yaml/yml；其他必要调参文件须显式指定。
 
-账号 passwd/shadow/group 原样进入运行路径，要求原厂 root 为 UID 0 且 shell 为 `/bin/sh`，不符合时拒绝打包而不改写密码或账户。原厂 init、inittab、nologin、securetty 和网络启动逻辑仅留存于私有快照，不覆盖项目启动树。`/etc/ws73/`、`/etc/wireless/` 普通文件和 `/root` 配置格式文件保留原路径；其他必要的 ISP/Sensor 调参文件可以重复使用 `--factory-runtime-path root/相对文件名` 指定，此路径也支持大于 1 MiB 的二进制调参文件，不接受脚本、启动树或越界路径。每个必需厂商内核模块必须与已验证原始输入的 SHA256 一致，否则拒绝打包。
+账号 passwd/shadow/group 原样进入运行路径，要求原厂 root 为 UID 0 且 shell 为 `/bin/sh`，不符合时拒绝打包而不改写密码或账户。原厂 init、inittab、nologin、securetty 和网络启动逻辑仅留存于私有快照，不覆盖项目启动树。`/etc/ws73/`、`/etc/wireless/` 普通文件和 `/root` 配置格式文件保留原路径；其他必要的 ISP/Sensor 调参文件可以重复使用 `--factory-runtime-path root/相对文件名` 指定，此路径也支持大于 1 MiB 的二进制调参文件，不接受脚本、启动树或越界路径。运行媒体模块来自与实际 RT 内核构建身份匹配的重编套件；打包核对全部模块的实际 SHA256、内部名称、ABI、依赖及参数。原厂模块只作为取证输入保留，不进入活动加载目录。
 
 以上文件、清单、账号和制品都属于私有输入或私有输出，不应加入公开 Git 仓库。镜像容量检查仍对包含快照后的最终文件系统生效。
 
@@ -94,7 +96,7 @@ python3 scripts/package-firmware.py \
 
 带早期救援环境的内核由救援进程先持有并喂硬件看门狗，应用通过 root 专用 Unix socket `/proc/1/root/run/rescue/watchdog.sock` 请求交接。救援明确释放后，应用必须真实打开设备、设置超时、启用并完成首次喂狗，才会报告 `watchdog_active=true`；占用或 ioctl 失败不会被当成成功。`watchdog=1` 交接失败终止服务，`watchdog=2` 记录未启用状态；模拟后端不操作硬件看门狗。
 
-应用健康运行后独立喂狗，异常退出不请求救援代喂，保留硬件超时复位语义。正常退出明确关闭并交还救援；无法确认交接时保留或重启硬件倒计时。原厂驱动通过启停 ioctl 交接，不依赖未证实的 magic-close 写入。人工救援的 hold 标记阻止 supervisor 再启应用，解除 hold 后才恢复启动；该策略的主机和 ARM 测试不能替代实机复位验收。
+应用健康运行后独立喂狗，异常退出不请求救援代喂，保留硬件超时复位语义。正常退出明确关闭并交还救援；无法确认交接时保留或重启硬件倒计时。RT 看门狗驱动通过启停 ioctl 交接；打开设备会启动计时，关闭设备不会重新装载超时，不能依赖 close 延长租约。人工救援的 hold 标记阻止 supervisor 再启应用，解除 hold 后才恢复启动；该策略的主机和 ARM 测试不能替代实机复位验收。
 
 
 ### 升级时保留当前应用配置
@@ -107,10 +109,10 @@ python3 scripts/package-firmware.py \
   --factory-backup-record /private/original-factory-rootfs.tar.gz \
   --runtime-data-root /private/current-data-backup/data \
   --runtime-backup-record /private/current-data-backup/proof.json \
-  --kernel-dir build/kernel-board \
+  --kernel-dir build/kernel-rt-board \
   --geometry-from /private/current-target.json --ubi-device ubi0
 ```
 
 该接口只迁入 `config/camera.conf` 和 `config/deploy.json` 两个普通文件，先用本次候选 ARM 程序的真实配置解析器和严格 JSON schema 校验，再以 0600 权限写入新镜像 `/data/config/`。原始值不重写，因此部署地址与采集模式保持升级前配置，启动初始化也不会覆盖已有配置。输入配置或父目录为符号链接、缺少文件、未知字段或无效配置都会拒绝打包。备份中的脚本、运行状态及 `/data/factory` 不进入活动路径；这些项仅记录在私有来源清单，不能替代完整主机备份。
 
-私有制品的 `runtime-data-inventory.json` 记录完整输入来源清单、已迁移文件 SHA256、遗漏项和实际备份证明文件 SHA256；manifest 单独记录此来源，不把当前设备根文件系统冒充厂商原始输入。RT 变体同样支持上述两个 runtime 参数。
+私有制品的 `runtime-data-inventory.json` 记录完整输入来源清单、已迁移文件 SHA256、遗漏项和实际备份证明文件 SHA256；manifest 单独记录此来源，不把当前设备根文件系统冒充厂商原始输入。当前 RT 固件支持上述两个 runtime 参数。

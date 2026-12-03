@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='supervisor-hold-',dir=ROOT/'build') as 
     supervisor=base/'supervise';supervisor.write_text(script)
     programs={
         'camera_service':f'''#!/usr/bin/env python3
-import signal,time
+import signal,time,os,resource
 from pathlib import Path
 p=Path({str(log)!r})
 def event(s):
@@ -36,9 +36,17 @@ def event(s):
 def stop(*args):event('stop');raise SystemExit(0)
 signal.signal(signal.SIGTERM,stop)
 event('start')
-while True:time.sleep(.02)
+while True:
+    if Path({str(base/'crash')!r}).exists():
+        resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+        os.kill(os.getpid(),signal.SIGSEGV)
+    time.sleep(.02)
 ''',
         'camera_ctl':'#!/bin/sh\nexit 0\n',
+        'camera-media-ready':'#!/bin/sh\nexit 0\n',
+        'camera_diagnostics':f'''#!/bin/sh
+printf '%s\\n' "$*" >> {str(base/'diagnostic-events')}
+''',
         'logger':'#!/bin/sh\nexit 0\n',
         'sleep':'#!/bin/sh\nexec /bin/sleep 0.05\n'}
     for name,data in programs.items():path=binary/name;path.write_text(data);path.chmod(0o755)
@@ -50,8 +58,13 @@ while True:time.sleep(.02)
         hold.touch();wait_for(lambda:events().count('stop')==1)
         time.sleep(.25);assert events().count('start')==1,'hold must prevent automatic restart'
         hold.unlink();wait_for(lambda:events().count('start')==2)
+        (base/'crash').touch()
+        wait_for(lambda:'_RC_139_SIGNAL_11_REASON_EXIT' in (base/'diagnostic-events').read_text())
+        (base/'crash').unlink()
+        wait_for(lambda:events().count('start')>=3)
+        assert '_RC_0_SIGNAL_0_REASON_HOLD' in (base/'diagnostic-events').read_text()
     finally:
         process.terminate()
         try:process.wait(timeout=3)
         except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
-print('PASS supervisor rescue hold: inhibit startup, graceful stop, no restart while held, resume')
+print('PASS supervisor lifecycle: hold/start/resume, graceful exit0 and actual child SIGSEGV wait139 event')

@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,12 +43,42 @@ class BoardKernel(unittest.TestCase):
             (p / '.config').write_text('CONFIG_PREEMPT_RT=y\n')
             (p / 'identity.json').write_text(json.dumps({'kernel_config_sha256': '0' * 64}))
             with self.assertRaisesRegex(ValueError, 'kernel_config_sha256'):
-                board.validate_rt_drivers(p, {'kernel_release': '5.10.221-rt113'}, p)
+                board.validate_rt_drivers(p, {'kernel_release': '5.10.221-rt113', 'module_vermagic': '5.10.221-rt113 SMP preempt_rt mod_unload ARMv7 thumb2 p2v8'}, p)
 
-    def test_ordinary_kernel_cannot_enter_rt_driver_mode(self):
+    def test_non_rt_release_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, 'pinned RT kernel'):
                 board.validate_rt_drivers(Path(tmp), {'kernel_release': '5.10.221'}, Path(tmp))
+
+
+    def test_rt_label_without_compiled_preempt_rt_flag_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, 'missing preempt_rt'):
+                board.validate_rt_drivers(Path(tmp), {'kernel_release': '5.10.221-rt113',
+                    'module_vermagic': '5.10.221-rt113 SMP mod_unload ARMv7 thumb2 p2v8'}, Path(tmp))
+
+    def test_repack_cli_requires_matching_rt_drivers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'output'
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/repack-board-kernel.py'),
+                '--factory-fit', 'not-read-before-argument-validation', '--output-dir', str(out)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('--rt-drivers', result.stderr)
+            self.assertFalse(out.exists())
+
+    def test_build_cli_has_no_variant_switch(self):
+        for option in ['--normal', '--rt']:
+            result = subprocess.run(['bash', str(ROOT / 'scripts/build-kernel.sh'), option],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('Usage:', result.stderr)
+
+    def test_build_requires_private_factory_fit_before_mutation(self):
+        result = subprocess.run(['bash', str(ROOT / 'scripts/build-kernel.sh'), '--factory-fit',
+            '/nonexistent-factory-fit-for-cli-test'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('private factory FIT is required', result.stderr)
 
 
 if __name__ == '__main__':

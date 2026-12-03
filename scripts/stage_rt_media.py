@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Stage the independent RT overlay and audit actual module metadata before copying."""
+"""Stage the RT runtime and audit actual module metadata before copying."""
 import argparse
 import hashlib
 import json
@@ -82,7 +82,11 @@ def stage_rt_media(module_dir, kernel_identity, rootfs):
     destination.mkdir(parents=True)
     for path, record in audited.values():
         shutil.copy2(path, destination / record['file'])
-    shutil.copytree(ROOT / 'board/hi3516cv610/rt-overlay', rootfs, dirs_exist_ok=True)
+    for relative in ('etc/init.d/S20media', 'usr/sbin/load-camera-media',
+                     'usr/sbin/camera-media-ready', 'usr/sbin/camera-supervise'):
+        destination = rootfs / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / 'board/hi3516cv610/overlay' / relative, destination)
     config = rootfs / 'etc/camera'
     config.mkdir(parents=True, exist_ok=True)
     (config / 'rt-media.conf').write_text(f"RT_KERNEL_RELEASE='{release}'\nRT_MODULE_DIR='/komod-rt'\n")

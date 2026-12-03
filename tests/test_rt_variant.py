@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from rt_variant import validate_rt_bundle, sha, normal_references
+from rt_variant import validate_rt_bundle, sha
 
 ABI='5.10.221-rt113 SMP preempt_rt mod_unload ARMv7 thumb2 p2v8'
 
@@ -90,14 +90,6 @@ class RTInputs(unittest.TestCase):
     def test_module_path_escape_rejected(self):
         self.deployment['modules'][0]['path']='../outside.ko';self.json(self.bundle/'deployment-manifest.json',self.deployment)
         with self.assertRaisesRegex(ValueError,'escapes'):self.validate()
-    def test_fallback_payload_hash_not_runtime_claim(self):
-        normal=self.base/'normal';normal.mkdir();entries={}
-        for name in ['kernel-reference.uImage','rootfs.ubifs','rootfs.tar.gz']:
-            self.write(normal/name,name.encode());entries[name]={'sha256':sha(normal/name)}
-        self.json(normal/'manifest.json',{'git_commit':'normal-source','artifacts':entries})
-        self.assertEqual(normal_references(normal)['hardware_validation'],'NOT_ASSERTED_BY_PACKAGER')
-        self.write(normal/'rootfs.ubifs',b'changed')
-        with self.assertRaisesRegex(ValueError,'rollback artifact changed'):normal_references(normal)
 
 
 if __name__=='__main__':unittest.main()

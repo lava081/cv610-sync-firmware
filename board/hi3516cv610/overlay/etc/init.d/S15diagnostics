@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "${1:-start}" in
+    stop) camera_diagnostics shutdown || logger -t camera 'W_DIAGNOSTICS_SHUTDOWN: planned marker not confirmed';;
+    start) : > /run/camera/diagnostics.enabled;;
+esac

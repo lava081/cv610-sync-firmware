@@ -11,7 +11,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev4'
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev5-rt'
 CAPACITY = 128 * 1024 * 1024
 
 
@@ -20,10 +20,13 @@ def crc(data):
 
 
 manifest = json.loads((OUT / 'manifest.json').read_text())
-variant = manifest.get('variant', 'normal')
+variant = manifest['variant']
+assert variant == 'rt'
 for name in ['rootfs.ubi', 'rootfs.ubifs', 'rootfs.nand.jffs2', 'kernel-reference.uImage']:
     assert 0 < (OUT / name).stat().st_size <= CAPACITY, name
 assert manifest['flash_capacity_check']['minimum_ubi_partition_bytes'] <= CAPACITY
+assert manifest['flash_capacity_check']['persistent_diagnostics_budget_bytes'] == 4 * 1024 * 1024
+assert manifest['flash_capacity_check']['image_plus_diagnostics_bytes'] == (OUT/'rootfs.ubifs').stat().st_size + 4 * 1024 * 1024
 geometry = manifest['flash']
 erase = geometry['erase_bytes']
 minimum = geometry.get('min_io_bytes', geometry['page_bytes'])
@@ -53,6 +56,11 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
     assert 'data/config' in names
     assert archive.getmember('./usr/sbin/camera-config-init').mode & 0o111
     assert 'usr/sbin/ptp4l' in names and 'usr/sbin/phc2sys' not in names
+    assert 'usr/bin/camera_diagnostics' in names and 'usr/bin/camera_flight_dump' in names
+    assert 'etc/camera/diagnostics.conf' in names
+    assert archive.getmember('./etc/init.d/S15diagnostics').mode & 0o111
+    assert b'diagnostics-supervise' in archive.extractfile('./etc/inittab').read()
+    assert not any(name.startswith('data/diagnostics/') and archive.getmember('./'+name).isfile() for name in names)
     for name in ['passwd', 'shadow', 'group']:
         member = archive.extractfile('./etc/' + name)
         data = member.read()
@@ -75,29 +83,25 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
             assert hashlib.sha256(archive.extractfile(member).read()).hexdigest() == record['sha256']
         imported_deploy = json.load(archive.extractfile('./data/config/deploy.json'))
         assert imported_deploy['network']['ip'] == runtime_data['deployment_ip']
-    if variant == 'rt':
-        assert archive.extractfile('./etc/camera/VARIANT').read() == b'rt\n'
-        assert not any(name == 'komod' or name.startswith('komod/') for name in names)
-        rt = manifest['rt_media']
-        staged = json.load(archive.extractfile('./etc/camera/rt-media.identity.json'))
-        assert len(staged['modules']) == rt['module_count'] == 42
-        assert staged['kernel']['module_vermagic'] == manifest['module_kernel_abi']
-        active = {name for name in names if name.startswith('komod-rt/') and name.endswith('.ko')}
-        assert len(active) == 42
-        for record in rt['modules']:
-            payload = archive.extractfile('./komod-rt/' + record['file']).read()
-            assert hashlib.sha256(payload).hexdigest() == record['sha256']
-            assert b'vermagic=' + manifest['module_kernel_abi'].encode() + b' ' in payload or b'vermagic=' + manifest['module_kernel_abi'].encode() + b'\0' in payload
-        assert len(staged['load_order']) == 26
-        assert manifest['kernel_variants']['rt']['preempt_model'] == 'PREEMPT_RT'
-        assert manifest['normal_rollback']['hardware_validation'] == 'NOT_ASSERTED_BY_PACKAGER'
-        assert manifest['hardware_validation'] == 'NOT_ASSERTED_BY_PACKAGER'
-        assert manifest['distribution'].startswith('PRIVATE_RT_CANDIDATE')
-        assert 'CONFIG_PREEMPT_RT=y' in (OUT / 'kernel-reference.config').read_text().splitlines()
-        assert (OUT / 'rt-drivers/upstream-inputs-private.tar.gz').is_file()
-        assert (OUT / 'legal-info/kernel-rt-patches').is_dir()
-    else:
-        assert not any(name.startswith('komod-rt/') for name in names)
+    assert archive.extractfile('./etc/camera/VARIANT').read() == b'rt\n'
+    assert not any(name == 'komod' or name.startswith('komod/') for name in names)
+    rt = manifest['rt_media']
+    staged = json.load(archive.extractfile('./etc/camera/rt-media.identity.json'))
+    assert len(staged['modules']) == rt['module_count'] == 42
+    assert staged['kernel']['module_vermagic'] == manifest['module_kernel_abi']
+    active = {name for name in names if name.startswith('komod-rt/') and name.endswith('.ko')}
+    assert len(active) == 42
+    for record in rt['modules']:
+        payload = archive.extractfile('./komod-rt/' + record['file']).read()
+        assert hashlib.sha256(payload).hexdigest() == record['sha256']
+        assert b'vermagic=' + manifest['module_kernel_abi'].encode() + b' ' in payload or b'vermagic=' + manifest['module_kernel_abi'].encode() + b'\0' in payload
+    assert len(staged['load_order']) == 26
+    assert manifest['kernel_variants']['rt']['preempt_model'] == 'PREEMPT_RT'
+    assert manifest['hardware_validation'] == 'NOT_ASSERTED_BY_PACKAGER'
+    assert manifest['distribution'].startswith('PRIVATE_RT_CANDIDATE')
+    assert 'CONFIG_PREEMPT_RT=y' in (OUT / 'kernel-reference.config').read_text().splitlines()
+    assert (OUT / 'rt-drivers/upstream-inputs-private.tar.gz').is_file()
+    assert (OUT / 'legal-info/kernel-rt-patches').is_dir()
     deploy = json.load(archive.extractfile('./etc/camera/deploy.json'))
     assert deploy['network']['ip'] == json.loads((ROOT / 'deploy.json').read_text())['network']['ip']
 checksum_rows = (OUT / 'SHA256SUMS').read_text().splitlines()

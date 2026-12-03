@@ -41,7 +41,7 @@ if [ "$writable" = 0 ]; then
     # This fallback never changes the files on the underlying filesystem.
     seed="$runtime/config-readonly-seed"
     mkdir -p "$seed"
-    for name in camera.conf deploy.json; do
+    for name in camera.conf deploy.json diagnostics.conf; do
         if [ -f "$data/config/$name" ]; then
             cp "$data/config/$name" "$seed/$name"
         fi
@@ -51,13 +51,13 @@ if [ "$writable" = 0 ]; then
         exit 1
     }
     mkdir -p "$data/config"
-    for name in camera.conf deploy.json; do
+    for name in camera.conf deploy.json diagnostics.conf; do
         [ ! -f "$seed/$name" ] || cp "$seed/$name" "$data/config/$name"
     done
     kind=tmpfs
 fi
 mkdir -p "$data/config" "$data/version" "$data/calibration"
-for name in camera.conf deploy.json; do
+for name in camera.conf deploy.json diagnostics.conf; do
     destination="$data/config/$name"
     # Keep existing files and even broken symlinks for deliberate repair;
     # defaults must never overwrite a pre-existing application configuration.

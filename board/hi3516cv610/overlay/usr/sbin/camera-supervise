@@ -1,29 +1,55 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+child=
+waited=0
+exit_reason=EXIT
+record_wait() {
+    result=$1
+    signal=0
+    [ "$result" -le 128 ] || signal=$((result-128))
+    read uptime unused < /proc/uptime
+    logger -t camera "APP_EXIT pid=$child rc=$result possible_signal=$signal reason=$exit_reason uptime=$uptime"
+    camera_diagnostics event "APP_EXIT_PID_${child}_RC_${result}_SIGNAL_${signal}_REASON_${exit_reason}" >/dev/null 2>&1 || :
+}
+supervisor_stop() {
+    exit_reason=SUPERVISOR_STOP
+    if [ -n "$child" ] && [ "$waited" -eq 0 ]; then
+        kill "$child" 2>/dev/null
+        wait "$child" 2>/dev/null
+        result=$?
+        record_wait "$result"
+    fi
+    exit 0
+}
+trap supervisor_stop TERM INT
 delay=1
 while :; do
     if [ -e /proc/1/root/run/rescue/hold ]; then sleep 1; continue; fi
-    if [ ! -e /run/camera/camera.enabled ] || [ ! -e /run/camera/media.ready ] || [ ! -d /sys/module/ot_venc ]; then
+    if [ ! -e /run/camera/camera.enabled ] || [ ! -e /run/camera/media.ready ] || ! camera-media-ready; then
         sleep 5
         continue
     fi
     start=$(cut -d. -f1 /proc/uptime)
     camera_service -c /data/config/camera.conf --deploy /data/config/deploy.json >> /tmp/log/camera.log 2>&1 &
     child=$!
+    waited=0
+    exit_reason=EXIT
+    logger -t camera "APP_START pid=$child"
+    camera_diagnostics event "APP_START_PID_${child}" >/dev/null 2>&1 || :
     misses=0
     held=0
     while kill -0 "$child" 2>/dev/null; do
         sleep 2
         if [ -e /proc/1/root/run/rescue/hold ]; then
             held=1
+            exit_reason=HOLD
             kill "$child" 2>/dev/null
-            wait "$child" 2>/dev/null
             break
         fi
         if timeout 3 camera_ctl status > /dev/null 2>&1; then misses=0; else misses=$((misses+1)); fi
         if [ "$misses" -ge 3 ]; then
-            logger -t camera 'E_SERVICE_UNRESPONSIVE; terminating blocked application'
+            exit_reason=UNRESPONSIVE
+            logger -t camera "E_SERVICE_UNRESPONSIVE pid=$child; terminating blocked application"
             kill "$child" 2>/dev/null
             sleep 2
             kill -KILL "$child" 2>/dev/null
@@ -35,6 +61,9 @@ while :; do
         fi
     done
     wait "$child"
+    result=$?
+    waited=1
+    record_wait "$result"
     [ "$held" -eq 0 ] || continue
     logger -t camera "E_SERVICE_EXIT; restart in ${delay}s"
     # Bound RAM log files. The service uses stderr only; no raw recording.

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Real PID 1 lives in rescue. Record the request in the writable real root
+# before sync/umount. The client waits at most 1.5 s for a durable receipt.
+if [ -x /newroot/usr/bin/camera_diagnostics ]; then
+    chroot /newroot /usr/bin/camera_diagnostics shutdown ||
+        echo 'W_DIAGNOSTICS_SHUTDOWN: durable planned marker not confirmed' >&2
+fi
+exit 0

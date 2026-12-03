@@ -3,5 +3,6 @@
 ::respawn:/sbin/rescue-watchdog
 ::respawn:/sbin/real-root-supervise
 ::ctrlaltdel:/bin/reboot
+::shutdown:/sbin/rescue-diagnostics-shutdown
 ::shutdown:/bin/sync
 ::shutdown:/bin/umount -a -r

@@ -4,6 +4,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"
+#include "flight_recorder.h"
 #include "sample_comm.h"
 #include "ss_mpi_ae.h"
 #include "ss_mpi_awb.h"
@@ -58,9 +59,9 @@ static uint64_t correlate_pts(uint64_t pts){
 }
 static void capture_observe(struct media *m){
     for(int i=0;i<4;i++){
-        ot_video_frame_info frame;if(ss_mpi_vi_get_chn_frame(0,0,&frame,0))break;
+        ot_video_frame_info frame;flight_record(FR_VI_ACQUIRE,FR_ENTER,0);int acquired=ss_mpi_vi_get_chn_frame(0,0,&frame,0);flight_record(FR_VI_ACQUIRE,FR_EXIT,acquired);if(acquired)break;
         uint64_t pts=frame.video_frame.pts,mono=correlate_pts(pts);size_t at=m->vi_count++%64;m->vi_pts[at]=pts;m->vi_mono[at]=mono;
-        m->health.captured++;m->health.last_capture_ns=cam_now(CLOCK_MONOTONIC);ss_mpi_vi_release_chn_frame(0,0,&frame);
+        m->health.captured++;m->health.last_capture_ns=cam_now(CLOCK_MONOTONIC);flight_record(FR_VI_RELEASE,FR_ENTER,0);int released=ss_mpi_vi_release_chn_frame(0,0,&frame);flight_record(FR_VI_RELEASE,FR_EXIT,released);
     }
 }
 static void debug_poll(struct media *m){
@@ -158,10 +159,10 @@ fail:media_close(m);return NULL;
 int media_poll(struct media *m,struct media_frame *f){
     capture_observe(m);debug_poll(m);
     struct pollfd poll_fd={.fd=m->fd,.events=POLLIN};int rc=poll(&poll_fd,1,0);if(rc<0)return errno==EINTR?0:-1;if(!rc)return 0;
-    ot_venc_chn_status status={0};if(ss_mpi_venc_query_status(0,&status))return -1;
+    ot_venc_chn_status status={0};flight_record(FR_VENC_QUERY,FR_ENTER,0);int queried=ss_mpi_venc_query_status(0,&status);flight_record(FR_VENC_QUERY,FR_EXIT,queried);if(queried)return -1;
     if(!status.cur_packs)return 0;if(status.cur_packs>256)return -1;
     memset(&m->stream,0,sizeof m->stream);m->stream.pack=m->packs;m->stream.pack_cnt=status.cur_packs;
-    if(ss_mpi_venc_get_stream(0,&m->stream,0))return -1;m->held=1;
+    flight_record(FR_VENC_ACQUIRE,FR_ENTER,0);int acquired=ss_mpi_venc_get_stream(0,&m->stream,0);flight_record(FR_VENC_ACQUIRE,FR_EXIT,acquired);if(acquired)return -1;m->held=1;
     size_t at=0;uint64_t pts=m->packs[0].pts;
     for(unsigned i=0;i<m->stream.pack_cnt;i++){
         ot_venc_pack *p=&m->packs[i];if(p->offset>p->len||p->len-p->offset>CAM_MAX_FRAME-at){media_release(m);return -1;}
@@ -176,7 +177,7 @@ int media_capture_observation(struct media *m,struct capture_observation *observ
     *observation=(struct capture_observation){.serial=m->vi_count,.monotonic_ns=m->vi_mono[(m->vi_count-1)%64]};
     return observation->monotonic_ns!=0;
 }
-void media_release(struct media *m){if(m&&m->held){ss_mpi_venc_release_stream(0,&m->stream);m->held=0;}}
+void media_release(struct media *m){if(m&&m->held){flight_record(FR_VENC_RELEASE,FR_ENTER,0);int released=ss_mpi_venc_release_stream(0,&m->stream);flight_record(FR_VENC_RELEASE,FR_EXIT,released);m->held=0;}}
 void media_close(struct media *m){
     if(!m)return;media_release(m);
     if(m->jpeg_created){ss_mpi_venc_stop_chn(1);ss_mpi_venc_destroy_chn(1);}

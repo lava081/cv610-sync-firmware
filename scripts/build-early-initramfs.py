@@ -73,7 +73,7 @@ def main():
     if tree.exists():
         shutil.rmtree(tree)
     tree.mkdir(mode=0o700)
-    for name in ['init', 'etc/inittab', 'sbin/rescue-telnet', 'sbin/real-root-supervise']:
+    for name in ['init', 'etc/inittab', 'sbin/rescue-telnet', 'sbin/real-root-supervise', 'sbin/rescue-diagnostics-shutdown']:
         target = tree / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / 'board/hi3516cv610/rescue' / name, target)

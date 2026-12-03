@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,12 +17,15 @@ import tarfile
 from flash_geometry import CAPACITY_LIMIT, load_geometry
 from factory_preserve import preserve
 from runtime_data_preserve import preserve_runtime
-from rt_variant import validate_rt_bundle, normal_references
-from kernel_abi import factory_module_abi, kernel_image_identity, validate_factory_modules
+from rt_variant import validate_rt_bundle
+from kernel_abi import kernel_image_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev4'
+VERSION = '0.1.0-dev5'
+DIAGNOSTIC_MAX_BYTES = 4 * 1024 * 1024
+PROGRAMS = ('camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe',
+            'camera_diagnostics', 'camera_flight_dump')
 
 
 def sha(path):
@@ -54,34 +58,77 @@ def archive(src, dst):
             raise RuntimeError('archive failed')
 
 
+
+def elf_debug_status(path):
+    sections = subprocess.check_output(['readelf', '-SW', str(path)], text=True)
+    notes = subprocess.check_output(['readelf', '-n', str(path)], text=True)
+    match = re.search(r'Build ID:\s*([0-9a-fA-F]+)', notes)
+    return {'symtab': bool(re.search(r'\]\s+\.symtab\s', sections)),
+            'DWARF_debug_info': bool(re.search(r'\]\s+\.debug_info\s', sections)),
+            'DWARF_debug_line': bool(re.search(r'\]\s+\.debug_line\s', sections)),
+            'build_id': match.group(1).lower() if match else None}
+
+
+def preserve_debug_symbols(out, stage, kernel_dir, kernel_identity, rt_identity):
+    directory = out / 'debug-symbols'
+    directory.mkdir(mode=0o700)
+    report = {'host_only': True, 'included_in_flash_images': False, 'userspace': {},
+              'module_symbols': 'rt-drivers contains the exact module payloads; SHA and source receipts identify modules without build IDs'}
+    for name in ['camera_service', 'camera_diagnostics', 'camera_flight_dump']:
+        source = ROOT / 'build/arm' / name
+        target = directory / (name + '.unstripped')
+        copy(source, target, 0o600)
+        original = elf_debug_status(source)
+        deployed = elf_debug_status(stage / 'usr/bin' / name)
+        if original['build_id'] != deployed['build_id']:
+            raise SystemExit('debug symbol build ID differs from deployed program: ' + name)
+        report['userspace'][name] = {'file': str(target.relative_to(out)),
+                                    'unstripped_sha256': sha(target),
+                                    'deployed_sha256': sha(stage / 'usr/bin' / name),
+                                    **original}
+    vmlinux = kernel_dir / 'vmlinux'
+    system_map = kernel_dir / 'System.map'
+    if not vmlinux.is_file() or not system_map.is_file():
+        raise SystemExit('RT kernel symbol materials missing')
+    copy(vmlinux, directory / 'vmlinux', 0o600)
+    copy(system_map, directory / 'System.map', 0o600)
+    report['kernel'] = {'file': 'debug-symbols/vmlinux', 'sha256': sha(vmlinux),
+                        'System_map_sha256': sha(system_map),
+                        'FIT_sha256': kernel_identity['sha256'], **elf_debug_status(vmlinux)}
+    report['kernel']['source_line_resolution_available'] = report['kernel']['DWARF_debug_info'] and report['kernel']['DWARF_debug_line']
+    report['kernel']['fallback'] = 'System.map and function+offset when DWARF is absent; no source-line resolution assertion'
+    report['modules'] = {}
+    for module in rt_identity['modules']:
+        path = out / 'rt-drivers' / module['path']
+        report['modules'][module['file']] = {'file': str(path.relative_to(out)),
+            'sha256': sha(path), 'source_repository': rt_identity['source_repository'],
+            'source_commit': rt_identity['source_commit'], **elf_debug_status(path)}
+    (directory / 'identity.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='Build the RT-only CV610 firmware from matched private kernel, module and factory inputs.')
     parser.add_argument('--volume-mib', type=int, default=16, help='UBI logical volume template only; not a partition claim')
     parser.add_argument('--geometry-from', type=Path, help='MTD/UBI JSON produced by telnet-deploy.py probe')
     parser.add_argument('--ubi-device', help='select ubiN when a probe contains several UBI devices')
     parser.add_argument('--factory-root', type=Path, default=ROOT / 'rootfs', help='private extracted complete factory rootfs; never committed')
     parser.add_argument('--factory-backup-record', type=Path, help='host full-backup file or inventory: its actual SHA256 is recorded')
-    parser.add_argument('--runtime-data-root', type=Path, help='explicit current application data backup; imports only validated config/camera.conf and config/deploy.json')
+    parser.add_argument('--runtime-data-root', type=Path, help='explicit current application data backup; imports validated camera/deployment settings and optional diagnostics.conf')
     parser.add_argument('--runtime-backup-record', type=Path, help='current data backup file or proof: its actual SHA256 is recorded')
     parser.add_argument('--factory-runtime-path', action='append', default=[], help='additional relative factory tuning/calibration file needed at its original runtime path')
-    parser.add_argument('--variant', choices=['normal', 'rt'], default='normal')
-    parser.add_argument('--kernel-dir', type=Path, help='validated build directory; defaults to kernel-built or kernel-rt-board')
-    parser.add_argument('--rt-media-dir', type=Path, help='strictly matched rebuilt RT media bundle; required for RT')
-    parser.add_argument('--normal-artifacts', type=Path, default=ROOT / ('artifacts/cam-' + VERSION), help='preserved normal package to reference for RT rollback')
+    parser.add_argument('--kernel-dir', type=Path, default=ROOT / 'build/kernel-rt-board', help='validated RT factory-DTB build directory')
+    parser.add_argument('--rt-media-dir', type=Path, default=ROOT / 'build/rt-media-output', help='strictly matched rebuilt RT media bundle')
     args = parser.parse_args()
-    module_abi = factory_module_abi(ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
     if args.runtime_backup_record and not args.runtime_data_root:
         parser.error('--runtime-backup-record requires --runtime-data-root')
-    is_rt = args.variant == 'rt'
-    if is_rt != bool(args.rt_media_dir):
-        parser.error('--rt-media-dir is required only for --variant rt')
-    kernel_dir = (args.kernel_dir or ROOT / ('build/kernel-rt-board' if is_rt else 'build/kernel-built')).resolve()
+    kernel_dir = args.kernel_dir.resolve()
     kernel = kernel_dir / 'uImage'
+    if not kernel.is_file():
+        parser.error('RT-only firmware requires a complete actual FIT kernel build')
     kernel_identity = None
     if kernel.is_file():
         kernel_identity = kernel_image_identity(kernel)
-        if not is_rt:
-            validate_factory_modules(kernel_identity, ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
         release_file = kernel_dir / 'kernel-release'
         if not release_file.is_file() or release_file.read_text().strip() != kernel_identity['kernel_release']:
             raise SystemExit('kernel-release metadata does not match the actual FIT kernel')
@@ -91,23 +138,20 @@ def main():
             raise SystemExit('module-vermagic metadata does not match the actual FIT kernel')
         if not identity_file.is_file() or json.loads(identity_file.read_text()) != kernel_identity:
             raise SystemExit('kernel identity record does not match the actual FIT kernel')
-    rt_identity = rollback = None
-    if is_rt:
-        if not kernel_identity:
-            parser.error('RT variant requires a complete actual FIT kernel build')
-        try:
-            rt_identity = validate_rt_bundle(args.rt_media_dir, kernel_dir, kernel_identity)
-            run('python3', ROOT / 'scripts/verify-early-initramfs.py', '--kernel', kernel,
-                '--receipt', kernel_dir / 'initramfs-identity.json')
-            rollback = normal_references(args.normal_artifacts)
-        except (ValueError, KeyError, OSError) as error:
-            parser.error(str(error))
-        module_abi = rt_identity['module_abi']
-        if not (ROOT / 'build/system/legal-info').is_dir():
-            parser.error('RT package requires the system corresponding-source/legal-info tree')
-        kernel_source_commit = subprocess.check_output(['git', '-C', str(ROOT / 'third_party/linux-cv610'), 'rev-parse', 'HEAD'], text=True).strip()
-        if kernel_source_commit != rt_identity['kernel_build_identity']['base_commit']:
-            parser.error('kernel source archive base differs from the RT build receipt')
+    if not kernel_identity:
+        parser.error('RT variant requires a complete actual FIT kernel build')
+    try:
+        rt_identity = validate_rt_bundle(args.rt_media_dir, kernel_dir, kernel_identity)
+        run('python3', ROOT / 'scripts/verify-early-initramfs.py', '--kernel', kernel,
+            '--receipt', kernel_dir / 'initramfs-identity.json')
+    except (ValueError, KeyError, OSError) as error:
+        parser.error(str(error))
+    module_abi = rt_identity['module_abi']
+    if not (ROOT / 'build/system/legal-info').is_dir():
+        parser.error('RT package requires the system corresponding-source/legal-info tree')
+    kernel_source_commit = subprocess.check_output(['git', '-C', str(ROOT / 'third_party/linux-cv610'), 'rev-parse', 'HEAD'], text=True).strip()
+    if kernel_source_commit != rt_identity['kernel_build_identity']['base_commit']:
+        parser.error('kernel source archive base differs from the RT build receipt')
     if not 16 <= args.volume_mib <= 112:
         parser.error('volume template must fit NAND with room for existing firmware')
     try:
@@ -126,15 +170,17 @@ def main():
     minimum_ubi_partition_bytes = (volume_lebs + bad_block_pebs + 4) * erase
     if minimum_ubi_partition_bytes > min(flash_bytes, geometry.get('partition_bytes', flash_bytes)):
         parser.error('UBI volume plus metadata/bad-block reserve exceeds physical flash')
-    for path in ['build/arm/camera_service', 'build/arm/camera_ctl', 'build/system/images/rootfs.tar']:
+    for path in [*('build/arm/' + name for name in PROGRAMS), 'build/system/images/rootfs.tar']:
         if not (ROOT / path).is_file():
             raise SystemExit(f'missing {path}; run make arm and scripts/build-system.sh')
-    out = ROOT / 'artifacts' / ('cam-' + VERSION + ('-rt' if is_rt else ''))
-    if is_rt and out.exists():
+    out = ROOT / 'artifacts' / ('cam-' + VERSION + '-rt')
+    if out.resolve() == args.rt_media_dir.resolve() or out.resolve() in args.rt_media_dir.resolve().parents:
+        parser.error('RT media input must be outside the generated firmware output directory')
+    if out.exists():
         shutil.rmtree(out)  # Never retain stale modules/evidence in the independent RT output.
     out.mkdir(parents=True, exist_ok=True)
     out.chmod(0o700)  # images contain private vendor account hashes and SDK blobs
-    stage = ROOT / ('build/staging-rootfs-rt' if is_rt else 'build/staging-rootfs')
+    stage = ROOT / 'build/staging-rootfs-rt'
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir()
@@ -143,7 +189,7 @@ def main():
     shutil.copytree(ROOT / 'board/hi3516cv610/overlay', stage, dirs_exist_ok=True, symlinks=True)
     copy(ROOT / 'deploy.json', stage / 'etc/camera/deploy.json', 0o644)
     # Disable generated duplicate daemons; project scripts own the service order.
-    keep = {'S10network', 'S20media', 'S30ptp', 'S40camera', 'S50monitor', 'rcS'}
+    keep = {'S10network', 'S15diagnostics', 'S20media', 'S30ptp', 'S40camera', 'S50monitor', 'rcS'}
     for path in (stage / 'etc/init.d').iterdir():
         if path.name not in keep:
             path.unlink()
@@ -169,7 +215,7 @@ def main():
         for path in (stage / directory).glob('*'):
             if path.is_file() and path.read_bytes()[:2] == b'#!':
                 path.chmod(0o755)
-    for program in ['camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe']:
+    for program in PROGRAMS:
         copy(ROOT / 'build/arm' / program, stage / 'usr/bin' / program, 0o755)
         run(ROOT / 'gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-strip', stage / 'usr/bin' / program)
     # Factory services never replace the controlled startup tree. Preserve their
@@ -183,21 +229,19 @@ def main():
         raise SystemExit('factory preservation: ' + str(error))
     # Original modules are always provenance-checked by preserve(), but the
     # active RT filesystem contains only the rebuilt RT module set.
-    if is_rt:
-        from stage_rt_media import stage_rt_media
-        rt_staged = stage_rt_media(args.rt_media_dir, kernel_identity, stage)
-        rt_identity['rootfs_module_identity'] = rt_staged
-    else:
-        for name in module_names:
-            copy(ROOT / 'rootfs/komod' / name, stage / 'komod' / name, 0o644)
+    from stage_rt_media import stage_rt_media
+    rt_staged = stage_rt_media(args.rt_media_dir, kernel_identity, stage)
+    rt_identity['rootfs_module_identity'] = rt_staged
     runtime_data = None
     if args.runtime_data_root:
         def validate_runtime(camera_conf, deploy_json):
             run('qemu-arm', '-L', stage, stage / 'usr/bin/camera_service', '-c', camera_conf,
                 '--deploy', deploy_json, '--check-config')
+        def validate_diagnostics(path):
+            run('qemu-arm', '-L', stage, stage / 'usr/bin/camera_diagnostics', '--check-config', path)
         try:
             runtime_data = preserve_runtime(args.runtime_data_root, stage, validate_runtime,
-                                            args.runtime_backup_record)
+                                            args.runtime_backup_record, validate_diagnostics)
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
             raise SystemExit('runtime configuration preservation: ' + str(error))
         (out / 'runtime-data-inventory.json').write_text(json.dumps(runtime_data, indent=2) + '\n')
@@ -205,7 +249,7 @@ def main():
     for d in ['data', 'data/config', 'data/calibration', 'data/version', 'run', 'proc', 'sys', 'tmp', 'dev', 'var/log']:
         (stage / d).mkdir(parents=True, exist_ok=True)
     (stage / 'etc/camera/VERSION').write_text(VERSION + '\n')
-    (stage / 'etc/camera/VARIANT').write_text(args.variant + '\n')
+    (stage / 'etc/camera/VARIANT').write_text('rt\n')
     if not (stage / 'usr/sbin/telnetd').exists():
         raise SystemExit('Telnet is mandatory: rebuild BusyBox with configs/busybox.fragment')
     # Ensure the required applet is actually available, not just a dangling link.
@@ -213,7 +257,7 @@ def main():
     for applet in ['telnetd', 'login', 'sha256sum', 'mount', 'pivot_root', 'base64', 'ntpd', 'timeout',
                    'awk', 'sed', 'cut', 'wc', 'tail', 'logger', 'syslogd', 'klogd', 'ifconfig', 'route',
                    'hostname', 'du', 'df', 'cp', 'mv', 'sync', 'stty', 'pidof', 'tar', 'zcat', 'logread',
-                   'od', 'dd', 'tr', 'cat', 'mktemp', 'readlink', 'rm']:
+                   'od', 'dd', 'tr', 'cat', 'mktemp', 'readlink', 'rm', 'gzip', 'chroot', 'sleep', 'mkdir', 'kill']:
         if applet not in busybox:
             raise SystemExit(f'required BusyBox applet missing: {applet}')
     # Exercise the preserved root login shell against this exact staged loader.
@@ -235,18 +279,19 @@ def main():
         size = (out / name).stat().st_size
         if size > flash_bytes:
             raise SystemExit(f'{name} is {size} bytes: exceeds 128 MiB firmware capacity')
-    if (out / 'rootfs.ubifs').stat().st_size > volume_lebs * leb:
-        raise SystemExit('UBIFS image exceeds the configured UBI logical volume')
+    if (out / 'rootfs.ubifs').stat().st_size + DIAGNOSTIC_MAX_BYTES > volume_lebs * leb:
+        raise SystemExit('UBIFS image plus bounded persistent diagnostics exceeds the UBI logical volume')
     # Make the shipped recipe relocatable after ubinize has consumed the path.
     cfg.write_text(cfg.read_text().replace(str(out / 'rootfs.ubifs'), 'rootfs.ubifs'))
-    app = ROOT / ('build/staging-app-rt' if is_rt else 'build/staging-app')
+    app = ROOT / 'build/staging-app-rt'
     if app.exists():
         shutil.rmtree(app)
     (app / 'bin').mkdir(parents=True)
-    for name in ['camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe']:
+    for name in PROGRAMS:
         copy(stage / 'usr/bin' / name, app / 'bin' / name, 0o755)
     copy(ROOT / 'board/hi3516cv610/overlay/etc/camera/camera.conf', app / 'camera.conf', 0o644)
     copy(ROOT / 'deploy.json', app / 'deploy.json', 0o644)
+    copy(ROOT / 'board/hi3516cv610/overlay/etc/camera/diagnostics.conf', app / 'diagnostics.conf', 0o644)
     copy(ROOT / 'board/hi3516cv610/overlay/usr/bin/camera_diag', app / 'bin/camera_diag', 0o755)
     for name in ['board-run.sh', 'telnet-install-app.sh', 'configure-runtime.sh']:
         copy(ROOT / 'scripts' / name, app / name, 0o755)
@@ -279,16 +324,15 @@ def main():
                 subprocess.run(['git', '-C', str(ROOT / 'third_party/linux-cv610'), 'archive', '--format=tar.gz', 'HEAD'], stdout=archive_file, check=True)
             shutil.copytree(ROOT / 'board/hi3516cv610/patches/linux', out / 'legal-info/kernel-patches', dirs_exist_ok=True)
             copy(kernel_dir / 'kernel-patches.SHA256SUMS', out / 'legal-info/kernel-patches.SHA256SUMS')
-    if is_rt:
-        shutil.copytree(kernel_dir / 'kernel-patches', out / 'legal-info/kernel-effective-patches', dirs_exist_ok=True)
-        copy(kernel_dir / 'initramfs.cpio', out / 'early-rescue/initramfs.cpio', 0o600)
-        copy(kernel_dir / 'rescue-busybox.config', out / 'legal-info/early-initramfs/rescue-busybox.config', 0o600)
-        shutil.copytree(ROOT / 'board/hi3516cv610/patches/linux-rt', out / 'legal-info/kernel-rt-patches', dirs_exist_ok=True)
-        shutil.copytree(ROOT / 'board/hi3516cv610/patches/rt-media', out / 'legal-info/rt-media-patches', dirs_exist_ok=True)
-        shutil.copytree(args.rt_media_dir, out / 'rt-drivers', dirs_exist_ok=True)
-        copy(ROOT / 'scripts/build-rt-media.sh', out / 'legal-info/build-rt-media.sh', 0o600)
-        copy(ROOT / 'scripts/stage_rt_media.py', out / 'legal-info/stage_rt_media.py', 0o600)
-        shutil.copytree(ROOT / 'board/hi3516cv610/rt-overlay', out / 'legal-info/rt-overlay', dirs_exist_ok=True)
+    shutil.copytree(kernel_dir / 'kernel-patches', out / 'legal-info/kernel-effective-patches', dirs_exist_ok=True)
+    copy(kernel_dir / 'initramfs.cpio', out / 'early-rescue/initramfs.cpio', 0o600)
+    copy(kernel_dir / 'rescue-busybox.config', out / 'legal-info/early-initramfs/rescue-busybox.config', 0o600)
+    shutil.copytree(ROOT / 'board/hi3516cv610/patches/linux-rt', out / 'legal-info/kernel-rt-patches', dirs_exist_ok=True)
+    shutil.copytree(ROOT / 'board/hi3516cv610/patches/rt-media', out / 'legal-info/rt-media-patches', dirs_exist_ok=True)
+    shutil.copytree(args.rt_media_dir, out / 'rt-drivers', dirs_exist_ok=True)
+    copy(ROOT / 'scripts/build-rt-media.sh', out / 'legal-info/build-rt-media.sh', 0o600)
+    copy(ROOT / 'scripts/stage_rt_media.py', out / 'legal-info/stage_rt_media.py', 0o600)
+    shutil.copytree(ROOT / 'board/hi3516cv610/overlay', out / 'legal-info/rt-startup', dirs_exist_ok=True)
     rescue_config = ROOT / 'build/rescue-busybox/effective.config'
     if rescue_config.is_file():
         rescue_legal = out / 'legal-info/rescue-busybox'
@@ -341,8 +385,9 @@ def main():
             raise SystemExit('board FIT identity does not match the packaged factory DTB')
         copy(board_identity, out / 'board-fit-identity.json', 0o600)
         copy(factory_dtb, out / 'factory-board.dtb', 0o600)
+    debug_symbols = preserve_debug_symbols(out, stage, kernel_dir, kernel_identity, rt_identity)
     source_files = subprocess.check_output(['git', 'ls-files'], cwd=ROOT, text=True).splitlines()
-    manifest = {'version': VERSION, 'variant': args.variant, 'hardware_validation': 'NOT_ASSERTED_BY_PACKAGER', 'kind': 'PRIVATE_BOARD_BRINGUP_CANDIDATE',
+    manifest = {'version': VERSION, 'variant': 'rt', 'hardware_validation': 'NOT_ASSERTED_BY_PACKAGER', 'kind': 'PRIVATE_BOARD_BRINGUP_CANDIDATE',
                 'git_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                 'git_dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
                 'factory_ip': '192.168.1.168', 'telnet_port': 23, 'factory_configuration_modified': False,
@@ -355,9 +400,12 @@ def main():
                 'flash_capacity_check': {'passed': True, 'capacity_bytes': flash_bytes,
                                         'minimum_ubi_partition_bytes': minimum_ubi_partition_bytes,
                                         'bad_block_reserve_pebs': bad_block_pebs,
+                                        'persistent_diagnostics_budget_bytes': DIAGNOSTIC_MAX_BYTES,
+                                        'image_plus_diagnostics_bytes': (out / 'rootfs.ubifs').stat().st_size + DIAGNOSTIC_MAX_BYTES,
                                         'whole_flash_layout_check': 'PENDING_REAL_BOARD_PROFILE'},
                 'kernel_image_included': kernel.is_file(), 'bootloader_image_included': False,
                 'module_kernel_abi': module_abi,
+                'debug_symbols': debug_symbols,
                 'factory_preservation': factory_preservation,
                 'runtime_data_preservation': ({key: value for key, value in runtime_data.items()
                                               if key not in ['inventory', 'omitted_paths']} if runtime_data else None),
@@ -367,21 +415,12 @@ def main():
                               for p in out.iterdir() if p.is_file() and p.name not in ['manifest.json', 'SHA256SUMS']}}
     if board_identity.is_file():
         manifest['board_fit_identity'] = json.loads(board_identity.read_text())
-    if is_rt:
-        manifest['rt_media'] = rt_identity
-        manifest['normal_rollback'] = rollback
-        manifest['distribution'] = 'PRIVATE_RT_CANDIDATE_VENDOR_PAYLOAD_RIGHTS_NOT_ESTABLISHED'
-    manifest['kernel_variants'] = {}
-    if kernel.is_file():
-        manifest['kernel_variants'][args.variant] = {
-            'image': 'kernel-reference.uImage', 'default': not is_rt, 'preempt_model': 'PREEMPT_RT' if is_rt else 'PREEMPT_NONE',
-            'kernel_release': kernel_identity['kernel_release'], 'module_vermagic': kernel_identity['module_vermagic'],
-            'size': kernel.stat().st_size, 'sha256': sha(kernel)}
-    rt = out / 'rt-kernel/kernel-rt.uImage'
-    rt_info = out / 'rt-kernel/variant.json'
-    if not is_rt and rt.is_file() and rt_info.is_file():
-        manifest['kernel_variants']['preempt_rt'] = json.loads(rt_info.read_text())
-        manifest['kernel_variants']['preempt_rt'].update(default=False, size=rt.stat().st_size, sha256=sha(rt))
+    manifest['rt_media'] = rt_identity
+    manifest['distribution'] = 'PRIVATE_RT_CANDIDATE_VENDOR_PAYLOAD_RIGHTS_NOT_ESTABLISHED'
+    manifest['kernel_variants'] = {'rt': {
+        'image': 'kernel-reference.uImage', 'default': True, 'preempt_model': 'PREEMPT_RT',
+        'kernel_release': kernel_identity['kernel_release'], 'module_vermagic': kernel_identity['module_vermagic'],
+        'size': kernel.stat().st_size, 'sha256': sha(kernel)}}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     files = sorted(p for p in out.rglob('*') if p.is_file() and p != out / 'SHA256SUMS')
     (out / 'SHA256SUMS').write_text(''.join(sha(p)+'  '+str(p.relative_to(out))+'\n' for p in files))

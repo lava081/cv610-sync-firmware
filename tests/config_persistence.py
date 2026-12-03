@@ -56,7 +56,7 @@ def prepare(root, image=None):
     copy_binary(ROOT / 'build/host/camera_ctl', '/usr/bin/camera_ctl', root)
     copy_binary(ROOT / 'build/host/camera_service', '/usr/bin/camera_service', root)
     startup = ['etc/init.d/rcS', 'etc/init.d/S10network', 'usr/sbin/camera-config-init', 'etc/fstab',
-               'etc/camera/camera.conf', 'etc/camera/deploy.json']
+               'etc/camera/camera.conf', 'etc/camera/deploy.json', 'etc/camera/diagnostics.conf']
     if image:
         with tarfile.open(image) as archive:
             members = {member.name.removeprefix('./'): member for member in archive}
@@ -111,6 +111,7 @@ def child_boot(root, read_only, separate, volatile):
     storage = (root / 'run/camera/config-storage').read_text().splitlines()[0]
     # Resolve any absolute configuration symlinks in the same root as init.
     config_bytes = subprocess.check_output(['chroot', str(root), '/bin/cat', '/data/config/deploy.json'])
+    diagnostics_bytes = subprocess.check_output(['chroot', str(root), '/bin/cat', '/data/config/diagnostics.conf'])
     settings = json.loads(config_bytes)
     ctl = ['chroot', str(root), '/usr/bin/camera_ctl', '-c', '/data/config/camera.conf', 'get']
     mode = subprocess.check_output(ctl + ['frame_sync'], text=True).strip()
@@ -123,6 +124,7 @@ def child_boot(root, read_only, separate, volatile):
     assert address == settings['network']['ip']
     assert ('W_CONFIG_VOLATILE' in result.stderr) == (storage == 'volatile')
     print(json.dumps({'storage': storage, 'settings': settings, 'mode': mode,
+                      'diagnostics_sha256': hashlib.sha256(diagnostics_bytes).hexdigest(),
                       'config_sha256': hashlib.sha256(config_bytes).hexdigest()}))
 
 
@@ -146,6 +148,7 @@ def populate(root, destination):
     settings['network']['ip'] = '192.168.50.22'
     settings['capture']['mode'] = 'free_running'
     settings['capture']['trigger_edge'] = 'falling'
+    (config / 'diagnostics.conf').write_text('enabled=1\nbudget_kib=512\nflush_seconds=7\n')
     (config / 'deploy.json').write_text(json.dumps(settings))
     return hashlib.sha256((config / 'deploy.json').read_bytes()).hexdigest()
 
@@ -165,16 +168,19 @@ def main(image=None):
         first = boot(root)
         assert first['storage'] == 'persistent'
         edited_sha = populate(root, root / 'data')
+        diagnostics_sha = hashlib.sha256((root / 'data/config/diagnostics.conf').read_bytes()).hexdigest()
         second = boot(root)
         third = boot(root)
         for result in [second, third]:
             assert result['storage'] == 'persistent' and result['mode'] == 'off'
             assert result['config_sha256'] == edited_sha
             assert result['settings']['capture']['trigger_edge'] == 'falling'
+            assert result['diagnostics_sha256'] == diagnostics_sha
         # The writable root directory is sufficient: no dedicated data mount.
         assert (root / 'etc/camera/deploy.json').read_bytes() == (ROOT / 'deploy.json').read_bytes()
         readonly = boot(root, read_only=True)
         assert readonly['storage'] == 'volatile' and readonly['config_sha256'] == edited_sha
+        assert readonly['diagnostics_sha256'] == diagnostics_sha
         assert hashlib.sha256((root / 'data/config/deploy.json').read_bytes()).hexdigest() == edited_sha
         store = Path(temporary) / 'data-store'
         store.mkdir()
@@ -182,6 +188,7 @@ def main(image=None):
         for _ in range(2):
             result = boot(root, read_only=True, separate=store)
             assert result['storage'] == 'persistent' and result['config_sha256'] == separate_sha
+            assert result['diagnostics_sha256'] == diagnostics_sha
         ram = boot(root, volatile=True)
         assert ram['storage'] == 'volatile'
         assert ram['settings']['capture']['mode'] == 'synchronized'

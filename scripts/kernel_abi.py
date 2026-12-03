@@ -19,14 +19,6 @@ def module_vermagic(path):
     return values.pop()
 
 
-def factory_module_abi(directory, module_list):
-    names = [n for n in Path(module_list).read_text().splitlines() if n and not n.startswith('#')]
-    values = {module_vermagic(Path(directory) / name) for name in names}
-    if len(values) != 1:
-        raise ValueError('preserved kernel modules have inconsistent vermagic')
-    return values.pop()
-
-
 def kernel_image_identity(path):
     path = Path(path)
     with tempfile.TemporaryDirectory(prefix='cam-kernel-abi-') as tmp:
@@ -53,28 +45,15 @@ def kernel_image_identity(path):
             'size': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def validate_factory_modules(identity, directory, module_list):
-    expected = factory_module_abi(directory, module_list)
-    if identity['module_vermagic'] != expected:
-        raise ValueError(f"kernel/module ABI mismatch: kernel={identity['module_vermagic']!r}, modules={expected!r}")
-    return expected
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--kernel', type=Path, required=True)
     p.add_argument('--output-dir', type=Path)
     p.add_argument('--expect-release')
-    p.add_argument('--factory-modules', type=Path)
-    p.add_argument('--module-list', type=Path)
     args = p.parse_args()
     identity = kernel_image_identity(args.kernel)
     if args.expect_release and identity['kernel_release'] != args.expect_release:
         p.error('actual FIT kernel release differs from the requested release')
-    if args.factory_modules:
-        if not args.module_list:
-            p.error('--module-list is required with --factory-modules')
-        validate_factory_modules(identity, args.factory_modules, args.module_list)
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         (args.output_dir / 'kernel-release').write_text(identity['kernel_release'] + '\n')

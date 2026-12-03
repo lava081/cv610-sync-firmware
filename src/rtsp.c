@@ -123,7 +123,13 @@ struct rtsp_server *rtsp_open(unsigned port,int h265){
     for(int i=0;i<MAX_CLIENTS;i++)s->c[i].fd=s->c[i].udp[0]=s->c[i].udp[1]=-1;
     s->fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);if(s->fd<0)goto fail;
     int yes=1;setsockopt(s->fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
-    struct sockaddr_in a={.sin_family=AF_INET,.sin_addr.s_addr=INADDR_ANY,.sin_port=htons(port)};
+#ifdef CAM_RTSP_TEST_LOOPBACK
+    /* MOCK/test executables are isolated from the production listener. */
+    const uint32_t listen_address=htonl(INADDR_LOOPBACK);
+#else
+    const uint32_t listen_address=INADDR_ANY;
+#endif
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_addr.s_addr=listen_address,.sin_port=htons(port)};
     if(bind(s->fd,(void*)&a,sizeof a)||listen(s->fd,MAX_CLIENTS))goto fail;return s;
 fail:rtsp_close(s);return NULL;
 }

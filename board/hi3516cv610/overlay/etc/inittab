@@ -4,8 +4,10 @@
 ::respawn:/usr/sbin/camera-supervise
 ::respawn:/usr/sbin/ptp-supervise
 ::respawn:/usr/sbin/ptp-observe
+::respawn:/usr/sbin/diagnostics-supervise
 ttyAMA0::respawn:/sbin/getty -L ttyAMA0 115200 vt100
 ::ctrlaltdel:/sbin/reboot
+::shutdown:/usr/sbin/camera-diagnostics-shutdown
 ::shutdown:/bin/sync
 ::shutdown:/bin/umount -a -r
 ::restart:/sbin/init

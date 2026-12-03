@@ -154,21 +154,3 @@ def validate_rt_bundle(bundle, kernel_dir, kernel_identity, metadata_reader=meta
             'hardware_validation': 'NOT_ASSERTED',
             'commercial_redistribution_assessment': 'NOT_ESTABLISHED_FOR_VENDOR_BINARY_PAYLOADS',
             'distribution': 'PRIVATE_CANDIDATE'}
-
-
-def normal_references(directory):
-    directory = Path(directory)
-    manifest_file = directory / 'manifest.json'
-    manifest = json.loads(manifest_file.read_text())
-    result = {'manifest_sha256': sha(manifest_file), 'source_commit': manifest['git_commit'],
-              'firmware_build_commit': manifest.get('firmware_build_commit', manifest['git_commit']),
-              'hardware_validation': 'NOT_ASSERTED_BY_PACKAGER', 'artifacts': {}}
-    if manifest.get('variant', 'normal') != 'normal':
-        raise ValueError('fallback reference must name the preserved normal package')
-    for name in ['kernel-reference.uImage', 'rootfs.ubifs', 'rootfs.tar.gz']:
-        path = directory / name
-        digest = sha(path)
-        if manifest['artifacts'][name]['sha256'] != digest:
-            raise ValueError('normal rollback artifact changed: ' + name)
-        result['artifacts'][name] = {'path': str(path.resolve()), 'sha256': digest, 'size': path.stat().st_size}
-    return result

@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Separate from media supervision; a recorder failure cannot grant a WD lease.
+trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+while :; do
+    if [ ! -e /run/camera/diagnostics.enabled ]; then sleep 2; continue; fi
+    camera_diagnostics run >/dev/null 2>&1 &
+    child=$!
+    wait "$child"
+    logger -t camera 'W_DIAGNOSTICS_EXIT: recorder stopped; media supervision unchanged'
+    sleep 10
+done

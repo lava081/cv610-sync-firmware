@@ -1,54 +1,36 @@
-# 使用板级原厂设备树封装普通内核
+# RT 板级内核与维护环境
 
-通用 DEMO 板设备树可能与目标板的 USB、SDIO、RTC 等启停状态不同。首次适配应比较实际板设备树与候选内核驱动的绑定、时钟、网络、内存和闪存支持，并保留板上启动参数及分区布局。
+内核使用私有原厂 FIT 中的实际设备树，保留板级 USB、SDIO、RTC、网络、时钟和内存配置。构建必须提供经核对的原厂 FIT；原始镜像和设备派生 DTB 不加入公开 Git。完整命令见[RT 构建说明](kernel-rt.md)。
 
-取得普通内核构建和只读保存的原厂 FIT 后，可独立封装：
+构建与重封装均检查 ARM 架构、FIT 配置映射、压缩方式以及加载和入口地址。zImage 若确有附加 DTB，会同步处理该副本；不识别的尾部内容会被拒绝。最终封装还要求匹配的 RT 媒体模块，不能通过修改 vermagic 或强制加载绕过校验。
 
-```sh
-make kernel
-python3 scripts/repack-board-kernel.py \
-  --factory-fit /absolute/private-backup/factory-kernel.bin \
-  --kernel-dir build/kernel-built \
-  --output-dir build/kernel-board
-```
+## 独立认证维护
 
-该入口检查 FIT 的 ARM 架构、加载与入口地址、压缩方式和配置映射，从私有原厂 FIT 取出外部 DTB，并保持新编译的普通内核代码。若 zImage 确有附加 DTB，也会替换该附加副本；不识别的尾部内容会导致拒绝封装。脚本验证实际内核版本及保留模块的 vermagic；RT 必须提供匹配的 `--rt-drivers` 校验输入，详见 [RT 板级构建](kernel-rt.md)。输入目录与输出目录必须分开，原始构建不会被覆盖。
+静态早期环境保留 BusyBox init 为 PID 1，负责子进程回收和系统关机。它独立挂载 proc、sysfs、devtmpfs、devpts，在 `192.168.1.168:2323` 运行经过 `/bin/login` 的 Telnet。账户取自明确提供的私有 `passwd`、`shadow`、`group`，拒绝空或锁定的 root 密码。CPIO 与内核包含该私有认证输入，不能当作公开源码发布。
 
-输出保留有效内核配置、补丁摘要、实际内核身份及设备树，并生成 `board-fit-identity.json`，记录原厂 FIT、DTB、输入和输出内核的 SHA256，以及附加 DTB 的实际状态。原厂镜像及设备派生设备树为私有输入，不应加入公开 Git；设备树与输入来源记录随私有板级制品保存。重新封装不能代替芯片驱动支持、NAND ECC/坏块策略核对或启动验证。
+UBIFS 根挂到 `/newroot` 后，使用其 BusyBox `linuxrc` 执行 inittab/rcS。真实根的 `/run`、`/etc` 和运行库不会覆盖维护环境；根挂载或 init 启动失败会保留维护，不自动重复启动可能残留服务的 init。修复后可同步并重启。
 
-封装过程只读输入并写主机输出目录，不访问设备，不更改 boot/env。只有一个启动槽且仅能通过 Telnet 访问时，重启后的内核、闪存挂载或网络故障会使 Telnet 恢复通道失效。RAM 刷写环境只能保护仍在运行的更新阶段；跨失败启动的回退必须依靠另行验证的引导器恢复机制或独立物理访问。
+这里是 chroot，不是进程或网络命名空间隔离。linuxrc 的 shutdown 路径会影响全局进程，不能把向它发送 TERM、QUIT、USR1 或 USR2 当作局部停止。维护控制只针对已确认的应用进程。真实 PID 1 的诊断 shutdown hook 在同步前请求持久记录；真实根或诊断服务不可用时不会伪造正常关闭标记。
 
-## 独立的早期认证维护环境
+生成器只复制早期 `init`、`etc/inittab`、指定 `sbin` 脚本及静态助手。`board/hi3516cv610/rescue/` 顶层的其他脚本用于在线 RAM 切根，不会混入早期镜像。构建输出保留输入 CPIO SHA256，校验器还会解压实际 FIT 内核，确认真正内嵌的 CPIO 与回执相同。
 
-需要在 UBIFS 挂载或其 init/运行库失效时继续维护，可选择在普通内核中内嵌精简静态环境：
+## Watchdog 所有权
 
-```sh
-bash scripts/build-rescue-busybox.sh
-python3 scripts/build-early-initramfs.py \
-  --accounts-dir /absolute/private-backup/rootfs/etc
-bash scripts/build-kernel.sh --early-initramfs build/early-initramfs/initramfs.cpio
-python3 scripts/repack-board-kernel.py \
-  --factory-fit /absolute/private-backup/factory-kernel.bin \
-  --kernel-dir build/kernel-early --output-dir build/kernel-board
-```
+厂商 SETOPTIONS、KEEPALIVE 的 ioctl 编码与 Linux 标准宏不同，双方使用 `include/watchdog_abi.h` 的明确 ABI。维护助手先确认真实设备的超时、启用状态并喂狗；应用须真正打开设备、配置和确认状态，才能报告自己的 watchdog 已启用。接管后助手不会因应用断连自动代喂，正常退出通过协议交回。
 
-账户取自明确提供的私有 `passwd`、`shadow`、`group`，拒绝空或锁定的 root 密码。CPIO 与内核均包含该私有认证输入，不能当作公开源码发布；更换维护密码应重新提供账户输入并构建。生成器只复制 `rescue/init`、`rescue/etc/inittab` 和 `rescue/sbin/` 中指定的早期脚本。该目录顶层的其他脚本用于在线 RAM 切根，两种入口不互相调用。
-
-`/init` 保留静态 BusyBox init 为 PID 1，负责回收子进程、重启维护服务和处理系统关机。它独立挂载 proc、sysfs、devtmpfs、devpts，在 `192.168.1.168:2323` 启动必须经过 `/bin/login` 的 Telnet。根卷挂载到 `/newroot` 后，通过其 BusyBox `linuxrc` 运行原有 inittab/rcS；真实系统的 `/run`、`/etc` 和动态库不会覆盖维护环境。根卷挂载或 init 启动失败会保留维护环境，不自动重复启动可能残留服务的 init。修复后可以同步并重启系统。
-
-这里使用 chroot，没有进程或网络命名空间隔离。BusyBox linuxrc 的 shutdown 路径会向全局进程发信号；不能把向它发送 TERM、QUIT、USR1 或 USR2 当作局部停止。维护控制只针对已确认的应用进程，不向 linuxrc 发送这些信号。系统级关机由维护 PID 1 处理。
-
-原厂 watchdog 不提供可靠的 write/magic-close 实现，因此独立静态助手使用 ioctl。模块启动后先由维护助手确认超时、启用状态并喂狗，再允许应用申请交接；应用必须真正取得设备、设置超时、启用并确认状态，才能报告自己的 watchdog 已启用。应用确认接管后，维护助手不会因连接断开自动代喂，应用故障仍会触发硬件重启。正常退出通过明确协议交回维护助手。
-
-已登录 2323 的维护人员可以显式暂停应用并接管计时器，进行修复：
+已登录维护环境的 root 可显式暂停应用并重新接管：
 
 ```sh
 /sbin/rescue-watchdog --recover
 /sbin/rescue-watchdog --status
-# 修复后允许应用监督器重新启动并申请真正的设备所有权
+# 修复完成后允许监督器重新启动应用并申请真实设备所有权
 /sbin/rescue-watchdog --resume
 ```
 
-`--recover` 设置运行期 hold，先终止已认证的应用进程，必要时强制终止该进程，再真实重新打开计时器；设备未能释放或 ioctl 失败时不会假报接管成功。控制 socket 仅允许 root，成功接管后的应用死亡与操作人员明确请求恢复是不同路径。故障出现前保持维护连接有助于在 watchdog 倒计时内发出恢复请求。
+恢复操作设置运行期 hold，终止已认证应用进程，必要时强制终止，再实际重新打开计时器。设备未释放或 ioctl 失败时不会假报成功。故障前保持维护连接有助于在硬件倒计时内发出请求。
 
-构建使用单独的 `build/kernel-early/`，不覆盖通用普通内核或 RT 产物。生成的配置、CPIO 身份、实际 FIT 内嵌校验与板级 DTB 身份随私有制品保存；验证入口会解压真实 FIT 中的内核，确认其内嵌 CPIO SHA256 与输入一致。压缩镜像尺寸必须连同坏块预算一起核对；常驻维护文件、进程和内存开销应在目标上测量。这一环境不能覆盖发生在 `/init` 之前的内核崩溃或网卡驱动故障，也不是自动恢复原厂镜像的备用启动槽。
+## 容量与恢复边界
+
+每个实际 FIT 都应核对分区容量、好块数量、NAND ECC 和引导器坏块跳过策略。OS 与 MMZ 地址边界必须保持一致，设备树不能把媒体保留内存重新交给 Linux 分配。
+
+早期维护能覆盖部分根卷、用户态 init 和库故障，不能覆盖 `/init` 之前的内核崩溃或网络驱动故障，也不是备用启动槽。完整原厂 boot/env/kernel/rootfs 备份应独立保留。没有经过验证的恢复通路时，失败启动后不能依赖 Telnet 自行恢复。

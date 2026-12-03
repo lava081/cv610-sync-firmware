@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import tarfile
 import time
@@ -122,6 +123,34 @@ def inspect(t, expected, require_pid1=False):
             'proof': t.run('id; pwd; cat /proc/self/maps; cat /proc/mounts; cat /proc/meminfo')}
 
 
+def planned_shutdown(t, root='/newroot'):
+    """Best-effort durable request before stopping the old-root recorder.
+
+    An acknowledgement records an observed maintenance request, never the cause
+    of a later reset. Older firmware and failed logging must remain maintainable.
+    This command does not stop processes or touch watchdog ownership.
+    """
+    if not root.startswith('/') or '\x00' in root:
+        raise ValueError('an absolute target root is required')
+    executable = shlex.quote(root.rstrip('/') + '/usr/bin/camera_diagnostics')
+    request = shlex.quote('/usr/bin/camera_diagnostics event PLANNED_FIRMWARE_UPGRADE_REQUEST && '
+                          '/usr/bin/camera_diagnostics shutdown')
+    command = (
+        f'if [ ! -x {executable} ]; then echo CAM_PLANNED_UNSUPPORTED; '
+        f'elif timeout 3 chroot {shlex.quote(root)} /bin/sh -c {request}; '
+        'then echo CAM_PLANNED_ACK; '
+        'else echo CAM_PLANNED_WARNING:$?; fi'
+    )
+    try:
+        output = t.run(command, timeout=5)
+        marker = output.strip().splitlines()[-1] if output.strip() else ''
+        status = {'CAM_PLANNED_ACK': 'acknowledged',
+                  'CAM_PLANNED_UNSUPPORTED': 'unsupported'}.get(marker, 'warning')
+        return {'status': status, 'request_only': True, 'output': output[-2048:]}
+    except (OSError, RuntimeError, TimeoutError) as error:
+        return {'status': 'warning', 'request_only': True, 'error': str(error)[-2048:]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='192.168.1.168')
@@ -134,7 +163,17 @@ def main():
     sub.add_parser('status')
     sub.add_parser('enter')
     sub.add_parser('unmount-oldroot')
+    command = sub.add_parser('planned-shutdown', help='best-effort durable maintenance request before stopping the recorder')
+    command.add_argument('--root', default='/newroot', help='root visible to this Telnet session; use / for the normal login')
     args = parser.parse_args()
+    if args.action == 'planned-shutdown':
+        t = TELNET.Telnet(args.host, args.port, 'root', TELNET.factory_password())
+        try:
+            print(json.dumps(planned_shutdown(t, args.root)))
+        finally:
+            t.close()
+        return
+    maintenance = {}
     if args.action in ['build', 'stage']:
         bundle, receipt = build_bundle(args.factory_root.resolve(), args.output)
         if args.action == 'build':
@@ -158,6 +197,7 @@ def main():
             check.close()
         t = TELNET.Telnet(args.host, args.port, 'root', password)
         try:
+            maintenance['planned_shutdown'] = planned_shutdown(t, '/')
             if t.run('pidof camera_service || true').strip():
                 raise RuntimeError('stop the camera service gracefully before takeover')
             t.run('nohup ' + REMOTE + '/bin/busybox sh ' + REMOTE +
@@ -173,7 +213,9 @@ def main():
             t = TELNET.Telnet(args.host, port, 'root', password)
             try:
                 report = inspect(t, receipt['busybox_sha256'], args.action in ['enter', 'unmount-oldroot'])
+                report.update(maintenance)
                 if args.action == 'unmount-oldroot':
+                    report['planned_shutdown'] = planned_shutdown(t, '/oldroot')
                     report['unmount'] = t.run('/sbin/rescue-unmount-oldroot')
                     report['mounts_after'] = t.run('cat /proc/mounts')
             finally:

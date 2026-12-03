@@ -1,5 +1,7 @@
 # 应用接口
 
+当前运行目标为 Linux 5.10.221-rt113 PREEMPT_RT 与精确匹配的重编媒体模块。服务启动前须通过 `camera-media-ready` 核验内核、加载回执和完整模块集合；原厂内核模块不参与运行。
+
 ## 配置
 
 `camera.conf` 为严格的 `key=value` 格式，支持空行和整行 `#` 注释。拒绝未知键和非法数值。配置先写临时文件、`fsync`，再通过同文件系统 `rename` 替换并同步目录。
@@ -163,3 +165,7 @@ JPEG 与 RAW 请求为异步：health 中状态 1 表示进行中、2 表示成�
 | W_CONFIG_VOLATILE | 未配置持久化 `/data`，配置仅保存在 RAM |
 
 `camera_latency` 通过绝对 CLOCK_MONOTONIC 定时输出 CSV 调度延迟和 P99/最大值。只有显式 `-p` 时设置 FIFO 调度，不自动调整其他线程优先级。
+
+## 复位诊断
+
+`/data/config/diagnostics.conf` 独立配置持久记录与应用 RAM 环；修改后下次相关进程启动生效，无需编译。默认总预算 4 MiB、每秒摘要、普通记录每 10 秒同步，异常事件请求立即保存。记录使用 boot ID 与 RAW 时间，不把未计划复位推断成已知原因。配置字段、CRC 解码、关机标记及流式导出见 [复位诊断](diagnostics.md)。

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Stream bounded evidence; never stage the archive in target RAM or flash.
+# Concurrent appends may leave an incomplete final CRC record in the archive.
+set -eu
+set -- data/diagnostics
+for file in flight-recorder.bin diagnostics.status; do
+    [ ! -f "/run/camera/$file" ] || set -- "$@" "run/camera/$file"
+done
+exec tar -C / -czf - "$@"
