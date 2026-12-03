@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """NAND/UBI image compatibility, independent of manufacturer part numbers."""
+import base64
 import binascii
 import json
 from pathlib import Path
@@ -21,8 +22,8 @@ for p in /sys/class/ubi/ubi[0-9]*; do
     u=${p##*/}; m=$(cat "$p/mtd_num"); e=$(cat "/sys/class/mtd/mtd$m/erasesize")
     echo "UBI $u $m $(cat "$p/min_io_size") $(cat "$p/eraseblock_size") $(cat "$p/bad_peb_count") $(cat "$p/reserved_for_bad")"
     for i in 0 1 2 3 4 5 6 7; do
-        h=$(dd if="/dev/mtd$m" bs=64 skip=$((i*e/64)) count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
-        echo "EC $u $i $h"
+        h=$(dd if="/dev/mtd$m" bs=64 skip=$((i*e/64)) count=1 2>/dev/null | base64 | tr -d ' \n')
+        echo "EC64 $u $i $h"
     done
 done
 for p in /sys/class/ubi/ubi[0-9]*_[0-9]*; do
@@ -55,10 +56,10 @@ def parse_probe(text):
             result['ubi_volumes'].append({
                 'device': row[1], 'leb_size': int(row[2]), 'reserved_ebs': int(row[3]),
                 'data_bytes': int(row[4]), 'type': row[5], 'name': ' '.join(row[6:])})
-        elif row[0] == 'EC' and len(row) == 4:
+        elif row[0] in ['EC', 'EC64'] and len(row) == 4:
             try:
-                header = bytes.fromhex(row[3])
-            except ValueError:
+                header = bytes.fromhex(row[3]) if row[0] == 'EC' else base64.b64decode(row[3], validate=True)
+            except (ValueError, binascii.Error):
                 continue
             if len(header) != 64 or header[:4] != b'UBI#' or header[4] != 1:
                 continue

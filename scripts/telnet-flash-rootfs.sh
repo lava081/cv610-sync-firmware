@@ -54,12 +54,12 @@ case "$page:$erase:$flash:$leb:$count:$minimum" in *[!0-9:]*) echo 'invalid sysf
 bytes=$(wc -c < "$image")
 [ "$bytes" -gt 0 ] && [ "$bytes" -le $((leb*count)) ] && [ "$bytes" -le 134217728 ] || { echo 'image exceeds target volume' >&2; exit 1; }
 [ $((bytes%leb)) = 0 ] || { echo 'UBIFS image must be LEB aligned' >&2; exit 1; }
-magic=$(od -An -tx4 -N4 "$image" | tr -d ' \n')
-[ "$magic" = 06101831 ] || { echo 'expected UBIFS volume content, not UBI/JFFS2/full-flash image' >&2; exit 1; }
-[ "$(od -An -tu1 -j20 -N1 "$image" | tr -d ' \n')" = 6 ] || { echo 'expected UBIFS superblock node' >&2; exit 1; }
+magic=$(dd if="$image" bs=4 count=1 2>/dev/null | od -x | awk 'NR==1{print $2 $3}')
+[ "$magic" = 18310610 ] || { echo 'expected UBIFS volume content, not UBI/JFFS2/full-flash image' >&2; exit 1; }
+[ "$(dd if="$image" bs=1 skip=20 count=1 2>/dev/null | od -b | awk 'NR==1{print $2}')" = 006 ] || { echo 'expected UBIFS superblock node' >&2; exit 1; }
 # UBIFS superblock is little-endian on this ARM platform. Compare the image's
 # own geometry, rather than accepting/rejecting a manufacturer/model name.
-set -- $(od -An -tu4 -j32 -N16 "$image")
+set -- $(dd if="$image" bs=1 skip=32 count=16 2>/dev/null | od -i | awk 'NR==1{for(i=2;i<=NF;i++)print $i}')
 [ "$#" = 4 ] || { echo 'truncated UBIFS superblock' >&2; exit 1; }
 [ "$1" = "$minimum" ] && [ "$2" = "$leb" ] && [ "$3" -gt 0 ] &&
     [ "$3" -le "$count" ] && [ "$count" -le "$4" ] && [ "$bytes" = $((leb*$3)) ] || {

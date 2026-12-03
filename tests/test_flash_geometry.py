@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Check no-OOB image portability and mandatory geometry/mount rejection."""
 import binascii
+import base64
 import copy
 import importlib.util
 from pathlib import Path
@@ -107,6 +108,8 @@ class GeometryTests(unittest.TestCase):
         parsed = flash.parse_probe(text)
         self.assertEqual(len(parsed['mtd']), 1)
         self.assertEqual(flash.geometry_from_probe(parsed)['ubi_vid_offset'], 2048)
+        encoded = text.replace('EC ubi0 0 ' + header.hex(), 'EC64 ubi0 0 ' + base64.b64encode(header).decode())
+        self.assertEqual(flash.geometry_from_probe(flash.parse_probe(encoded))['ubi_vid_offset'], 2048)
         corrupt = bytearray(header)
         corrupt[16] ^= 1
         parsed = flash.parse_probe(text.replace(header.hex(), corrupt.hex()))
