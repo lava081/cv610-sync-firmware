@@ -66,10 +66,16 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
         data = member.read()
         provenance = manifest['factory_preservation']
         inventory = json.load(archive.extractfile('.' + provenance['inventory']))
-        source = next(row for row in inventory['inventory'] if row['path'] == 'etc/' + name)
-        assert hashlib.sha256(data).hexdigest() == source['sha256']
-        preserved = archive.extractfile('.' + provenance['snapshot'] + '/files/etc/' + name).read()
-        assert preserved == data
+        if provenance.get('mode') == 'configuration_only':
+            assert provenance['account_policy'] == 'standard_private_accounts'
+            assert hashlib.sha256(data).hexdigest() == provenance['account_sha256'][name]
+            # Configuration-only migration must not fabricate original account backups.
+            assert not any(row['path'] == 'etc/' + name for row in inventory['inventory'])
+        else:
+            source = next(row for row in inventory['inventory'] if row['path'] == 'etc/' + name)
+            assert hashlib.sha256(data).hexdigest() == source['sha256']
+            preserved = archive.extractfile('.' + provenance['snapshot'] + '/files/etc/' + name).read()
+            assert preserved == data
     for rel in manifest['factory_preservation']['runtime_paths']:
         data = archive.extractfile('./' + rel).read()
         source = next(row for row in inventory['inventory'] if row['path'] == rel)
