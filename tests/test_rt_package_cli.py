@@ -25,6 +25,15 @@ class PackageCLI(unittest.TestCase):
         p = self.invoke('--normal-artifacts', '/does-not-exist')
         self.assertEqual(p.returncode, 2)
         self.assertIn('unrecognized arguments', p.stderr)
+    def test_configuration_only_requires_explicit_standard_accounts(self):
+        p = self.invoke('--factory-config-dir', '/configuration-only')
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('requires --accounts-dir', p.stderr)
+    def test_configuration_only_cannot_claim_full_backup(self):
+        p = self.invoke('--factory-config-dir', '/configuration-only', '--accounts-dir', '/standard-accounts',
+                        '--factory-backup-record', '/original-firmware')
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('cannot claim --factory-backup-record', p.stderr)
 
 if __name__ == '__main__':
     unittest.main()

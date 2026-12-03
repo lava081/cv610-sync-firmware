@@ -15,12 +15,20 @@ SDK_OBJECTS := $(addprefix build/sdk/,$(addsuffix .o,$(SDK_COMMON)))
 SDK_LIB_NAMES := ss_mpi ss_mpi_sysbind ss_mpi_sysmem ss_mpi_ae ss_mpi_isp ot_mpi_isp ss_mpi_awb dehaze extend_stats drc ldci bnr calcflicker ir_auto acs sns_hy006_3814_0011 sns_sc233hgs sns_sc233hgs_2l sns_sc4336p sns_sc450ai sns_sc500ai sns_imx662 sns_imx662_2l ss_mpi_aibnr svp_acl ss_mpi_km protobuf-c securec
 SDK_LIBS := $(addprefix $(SDK)/lib/hisilicon/lib,$(addsuffix .a,$(SDK_LIB_NAMES)))
 SDK_INCLUDES := -isystem $(SDK)/include/hisilicon -isystem $(SDK)/include/hisilicon/exp_inc -isystem $(SDK)/include/hisilicon/module -I$(SDK)/src/common
-.PHONY: all host arm test system kernel rt-media-experimental firmware clean
+.PHONY: all host arm test test-mtd-preflight system kernel rt-media-experimental firmware clean
 all: host arm
 host: build/host/camera_flight_dump build/host/camera_diagnostics build/host/test_flight_recorder build/host/camera_service build/host/camera_ctl build/host/test_core build/host/test_frame_sync build/host/test_capture_config build/host/test_gpio_reference build/host/test_clock_check
 arm: build/arm/camera_flight_dump build/arm/camera_diagnostics build/arm/test_flight_recorder build/arm/camera_service build/arm/camera_ctl build/arm/camera_service-sim build/arm/camera_latency build/arm/camera_netprobe build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check
 build/host build/arm build/sdk:
 	mkdir -p $@
+build/host/mtd-preflight: tools/mtd-preflight.c | build/host
+	$(CC_HOST) $(COMMON_FLAGS) $< $(LDFLAGS) -o $@
+build/arm/mtd-preflight: tools/mtd-preflight.c | build/arm
+	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) -static $< $(LDFLAGS) -o $@
+build/host/test_mtd_preflight: tests/test_mtd_preflight.c tools/mtd-preflight.c | build/host
+	$(CC_HOST) $(COMMON_FLAGS) $< $(LDFLAGS) -o $@
+test-mtd-preflight: build/host/test_mtd_preflight
+	build/host/test_mtd_preflight
 build/host/camera_service build/arm/camera_service build/arm/camera_service-sim build/host/test_core: $(PROJECT_HEADERS)
 build/host/camera_service: $(CORE) src/service.c src/media_mock.c include/camera.h | build/host
 	$(CC_HOST) $(COMMON_FLAGS) -DCAM_RTSP_TEST_LOOPBACK $(filter %.c,$^) $(LDFLAGS) -o $@

@@ -19,11 +19,13 @@ make firmware
 
 默认工具链路径为 `gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc`，可用 `TOOLCHAIN`、`CAM_TOOLCHAIN` 修改。MPP 示例依赖固定在 [dependencies.lock.json](configs/dependencies.lock.json) 中；可用 `SDK` 指定与设备驱动匹配的 SDK。更换 SDK 后需清理 `build/sdk/` 并重新构建应用。
 
-固件打包可用 `--factory-root` 指定私有实机完整根文件系统备份（默认 `rootfs/`），精确保留账号，并把原厂 `/etc`、小型 `/root` 文本、配置与标定文件保存到非执行私有目录 `/data/factory/<清单SHA256>/`。无线校准和配置保留原路径，额外 ISP/Sensor 调参可通过 `--factory-runtime-path` 指定；原厂服务不参与启动。运行模块仅使用与实际 RT 内核构建身份匹配的重编套件，逐项核对名称、依赖、参数和 SHA256；不会修改原厂输入目录。输出位于 `artifacts/cam-0.1.0-dev6-rt/`。打包硬限制为 128 MiB 主数据区，依据 MTD/UBI 几何适配 Flash，镜像不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
+固件打包支持仅迁移目标设备配置：`--factory-config-dir` 指定按原路径收集的 `etc/ws73/`、`etc/wireless/` 配置和校准数据，`--accounts-dir` 指定独立的私有标准账号目录，`--factory-config-record` 可记录配置采集校验依据。这一路径不读取原固件，清单明确记录没有原固件备份；标准账号必须与实际内嵌救援 initramfs 完全一致。其他 Sensor/ISP 数据可用 `--factory-runtime-path` 显式指定。`--factory-root` 兼容已有的私有完整根文件系统输入；两种输入互斥。
+
+配置迁移保存在非执行目录 `/data/factory/<清单SHA256>/`，无线配置和校准保留原路径，原厂服务不参与启动。运行模块仅使用与实际 RT 内核匹配的重编套件。`--output-dir` 可为每台设备选择独立的、尚不存在的 `build/` 或 `artifacts/` 子目录；默认输出 `artifacts/cam-0.1.0-dev6-rt/`。打包硬限制为 128 MiB 主数据区，依据实际 MTD/UBI 几何生成镜像，不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
 
 `make kernel` 构建固定 CV610 BSP 加 PREEMPT_RT 的 Linux 5.10.221-rt113、DTB 和 FIT；`make kernel-rt` 为同一 RT 构建入口。内核启用内嵌配置查询，并为 hleth 驱动补齐软件发送时间戳。媒体模块必须针对该内核及其实际导出符号重编，不能搭配原厂内核模块。构建和模块要求见 [RT 内核说明](docs/kernel-rt.md) 与 [媒体模块源码重编路线](docs/rt-media.md)。
 
-打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。原厂完整备份用于数据保全与恢复，不作为本工程的另一发布目标。
+打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。原厂固件不作为本工程的另一发布目标。
 
 ## 运行时部署配置
 

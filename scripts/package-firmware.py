@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tarfile
 from flash_geometry import CAPACITY_LIMIT, load_geometry
-from factory_preserve import preserve
+from factory_preserve import preserve, preserve_configuration, verify_rescue_accounts
 from runtime_data_preserve import preserve_runtime
 from rt_variant import validate_rt_bundle
 from kernel_abi import kernel_image_identity
@@ -112,7 +112,13 @@ def main():
     parser.add_argument('--volume-mib', type=int, default=16, help='UBI logical volume template only; not a partition claim')
     parser.add_argument('--geometry-from', type=Path, help='MTD/UBI JSON produced by telnet-deploy.py probe')
     parser.add_argument('--ubi-device', help='select ubiN when a probe contains several UBI devices')
-    parser.add_argument('--factory-root', type=Path, default=ROOT / 'rootfs', help='private extracted complete factory rootfs; never committed')
+    factory_inputs = parser.add_mutually_exclusive_group()
+    factory_inputs.add_argument('--factory-root', type=Path, help='private extracted complete factory rootfs; never committed')
+    factory_inputs.add_argument('--factory-config-dir', type=Path, help='target-specific selected configuration only; no original firmware backup')
+    parser.add_argument('--factory-config-record', type=Path, help='configuration-only collection inventory/proof, not an original firmware backup')
+    parser.add_argument('--accounts-dir', type=Path, help='private standard passwd/shadow/group, required with --factory-config-dir')
+    parser.add_argument('--output-dir', type=Path, help='explicit isolated output directory for this target')
+    parser.add_argument('--target-kernel-record', type=Path, help='target DT/ECC compatibility receipt for the selected existing kernel')
     parser.add_argument('--factory-backup-record', type=Path, help='host full-backup file or inventory: its actual SHA256 is recorded')
     parser.add_argument('--runtime-data-root', type=Path, help='explicit current application data backup; imports validated camera/deployment settings and optional diagnostics.conf')
     parser.add_argument('--runtime-backup-record', type=Path, help='current data backup file or proof: its actual SHA256 is recorded')
@@ -120,6 +126,13 @@ def main():
     parser.add_argument('--kernel-dir', type=Path, default=ROOT / 'build/kernel-rt-board', help='validated RT factory-DTB build directory')
     parser.add_argument('--rt-media-dir', type=Path, default=ROOT / 'build/rt-media-output', help='strictly matched rebuilt RT media bundle')
     args = parser.parse_args()
+    if args.factory_config_dir:
+        if not args.accounts_dir or args.factory_backup_record:
+            parser.error('--factory-config-dir requires --accounts-dir and cannot claim --factory-backup-record')
+    elif args.accounts_dir or args.factory_config_record:
+        parser.error('--accounts-dir and --factory-config-record require --factory-config-dir')
+    else:
+        args.factory_root = args.factory_root or ROOT / 'rootfs'
     if args.runtime_backup_record and not args.runtime_data_root:
         parser.error('--runtime-backup-record requires --runtime-data-root')
     kernel_dir = args.kernel_dir.resolve()
@@ -140,10 +153,21 @@ def main():
             raise SystemExit('kernel identity record does not match the actual FIT kernel')
     if not kernel_identity:
         parser.error('RT variant requires a complete actual FIT kernel build')
+    target_kernel_record = None
+    if args.target_kernel_record:
+        target_kernel_record = json.loads(args.target_kernel_record.read_text())
+        if target_kernel_record.get('selected_kernel', {}).get('sha256') != kernel_identity['sha256']:
+            parser.error('target kernel compatibility record does not match the actual FIT')
+        selected_dt = kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
+        if target_kernel_record.get('selected_static_dt_sha256') != sha(selected_dt):
+            parser.error('target compatibility record does not match the selected static DT')
     try:
         rt_identity = validate_rt_bundle(args.rt_media_dir, kernel_dir, kernel_identity)
         run('python3', ROOT / 'scripts/verify-early-initramfs.py', '--kernel', kernel,
             '--receipt', kernel_dir / 'initramfs-identity.json')
+        if args.factory_config_dir:
+            verify_rescue_accounts(args.accounts_dir, kernel_dir / 'initramfs.cpio',
+                                   kernel_dir / 'initramfs-identity.json')
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))
     module_abi = rt_identity['module_abi']
@@ -173,7 +197,19 @@ def main():
     for path in [*('build/arm/' + name for name in PROGRAMS), 'build/system/images/rootfs.tar']:
         if not (ROOT / path).is_file():
             raise SystemExit(f'missing {path}; run make arm and scripts/build-system.sh')
-    out = ROOT / 'artifacts' / ('cam-' + VERSION + '-rt')
+    out = args.output_dir.resolve() if args.output_dir else ROOT / 'artifacts' / ('cam-' + VERSION + '-rt')
+    if out == ROOT or ROOT not in out.parents or out in (ROOT / 'build', ROOT / 'artifacts'):
+        parser.error('output must be an isolated child directory inside the ignored build/ or artifacts/ tree')
+    if not any(parent in out.parents for parent in (ROOT / 'build', ROOT / 'artifacts')):
+        parser.error('output must be inside the ignored build/ or artifacts/ tree')
+    protected = [args.factory_config_dir, args.factory_root, args.accounts_dir,
+                 args.runtime_data_root, args.kernel_dir, args.rt_media_dir,
+                 ROOT / 'build/arm', ROOT / 'build/system', ROOT / 'build/staging-rootfs-rt']
+    if any(path and (out == path.resolve() or out in path.resolve().parents)
+           for path in protected):
+        parser.error('output must not contain any packaging input directory')
+    if args.output_dir and out.exists():
+        parser.error('explicit output directory already exists; select a new target generation')
     if out.resolve() == args.rt_media_dir.resolve() or out.resolve() in args.rt_media_dir.resolve().parents:
         parser.error('RT media input must be outside the generated firmware output directory')
     if out.exists():
@@ -223,8 +259,12 @@ def main():
     module_names = [name for name in (ROOT / 'board/hi3516cv610/modules.list').read_text().splitlines()
                     if name and not name.startswith('#')]
     try:
-        factory_preservation = preserve(args.factory_root, stage, ROOT / 'rootfs/komod', module_names,
-                                        args.factory_backup_record, args.factory_runtime_path)
+        if args.factory_config_dir:
+            factory_preservation = preserve_configuration(args.factory_config_dir, args.accounts_dir,
+                stage, args.factory_config_record, args.factory_runtime_path)
+        else:
+            factory_preservation = preserve(args.factory_root, stage, ROOT / 'rootfs/komod', module_names,
+                                            args.factory_backup_record, args.factory_runtime_path)
     except (ValueError, OSError) as error:
         raise SystemExit('factory preservation: ' + str(error))
     # Original modules are always provenance-checked by preserve(), but the
@@ -415,6 +455,10 @@ def main():
                               for p in out.iterdir() if p.is_file() and p.name not in ['manifest.json', 'SHA256SUMS']}}
     if board_identity.is_file():
         manifest['board_fit_identity'] = json.loads(board_identity.read_text())
+    if target_kernel_record:
+        copy(args.target_kernel_record, out / 'target-kernel-identity.json', 0o600)
+        manifest['target_kernel_compatibility'] = {'record': 'target-kernel-identity.json',
+            'sha256': sha(out / 'target-kernel-identity.json'), 'identity': target_kernel_record}
     manifest['rt_media'] = rt_identity
     manifest['distribution'] = 'PRIVATE_RT_CANDIDATE_VENDOR_PAYLOAD_RIGHTS_NOT_ESTABLISHED'
     manifest['kernel_variants'] = {'rt': {

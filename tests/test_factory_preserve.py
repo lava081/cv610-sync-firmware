@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Factory migration boundaries, with synthetic inputs and no private secrets."""
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -99,6 +100,41 @@ class Preservation(unittest.TestCase):
         self.assertEqual(one['host_backup_record']['sha256'], factory.sha(record))
         self.write(self.source, 'root/version', b'new version')
         self.assertNotEqual(one['source_inventory_sha256'], self.apply()['source_inventory_sha256'])
+
+    def test_selected_configuration_without_firmware_or_factory_accounts(self):
+        selected = self.source.parent / 'selected'
+        self.write(selected, 'etc/ws73/wifi_cali.bin', b'own calibration')
+        self.write(selected, 'etc/wireless/hostapd.conf', b'own network')
+        result = factory.preserve_configuration(selected, self.source / 'etc', self.stage)
+        self.assertEqual(result['mode'], 'configuration_only')
+        self.assertEqual(result['original_firmware_backup'], 'none_requested_by_user')
+        self.assertIsNone(result['host_backup_record'])
+        self.assertEqual((self.stage / 'etc/shadow').read_bytes(), (self.source / 'etc/shadow').read_bytes())
+        self.assertEqual((self.stage / 'etc/ws73/wifi_cali.bin').read_bytes(), b'own calibration')
+        self.assertNotIn('etc/shadow', (self.stage / result['inventory'].lstrip('/')).read_text())
+        self.write(selected, 'komod/test.ko', b'not configuration')
+        with self.assertRaisesRegex(ValueError, 'outside the explicit migration set'):
+            factory.preserve_configuration(selected, self.source / 'etc', self.stage)
+
+    def test_rescue_accounts_require_exact_verified_cpio(self):
+        data = bytearray()
+        def add(name, content):
+            nonlocal data
+            encoded = name.encode() + b'\0'
+            fields = [1, 0o100600, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(encoded), 0]
+            data.extend(b'070701' + ''.join(f'{v:08x}' for v in fields).encode() + encoded)
+            data.extend(b'\0' * (-len(data) % 4)); data.extend(content)
+            data.extend(b'\0' * (-len(data) % 4))
+        for name in ('passwd', 'shadow', 'group'):
+            add('etc/' + name, (self.source / 'etc' / name).read_bytes())
+        add('TRAILER!!!', b'')
+        cpio = self.write(self.source.parent, 'rescue.cpio', data)
+        receipt = self.write(self.source.parent, 'receipt.json', json.dumps({
+            'cpio_bytes': len(data), 'cpio_sha256': hashlib.sha256(data).hexdigest()}).encode())
+        self.assertTrue(factory.verify_rescue_accounts(self.source / 'etc', cpio, receipt))
+        self.write(self.source, 'etc/shadow', b'different standard credential')
+        with self.assertRaisesRegex(ValueError, 'differs from authenticated rescue CPIO'):
+            factory.verify_rescue_accounts(self.source / 'etc', cpio, receipt)
 
 
 if __name__ == '__main__':
