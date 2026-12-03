@@ -37,7 +37,7 @@ static unsigned installed;
 static uint64_t now_ns(clockid_t id){struct timespec t;if(clock_gettime(id,&t))return 0;return (uint64_t)t.tv_sec*1000000000ULL+(uint64_t)t.tv_nsec;}
 static void notify(const char *token,size_t length){if(event_fd>=0){ssize_t ignored=sendto(event_fd,token,length,MSG_DONTWAIT|MSG_NOSIGNAL,(void *)&event_address,sizeof event_address);(void)ignored;}}
 const char *flight_stage_name(unsigned stage){
-    static const char *const names[]={"NONE","BOOT","MEDIA_INIT","LOOP","VI_ACQUIRE","VI_RELEASE","VENC_QUERY","VENC_ACQUIRE","VENC_RELEASE","RTSP_STEP","RTSP_PUSH","IPC","HEALTH","WATCHDOG","SEQUENCE","MEDIA_CLOSE","APP_EXIT","CLOCK"};
+    static const char *const names[]={"NONE","BOOT","MEDIA_INIT","LOOP","VI_ACQUIRE","VI_RELEASE","VENC_QUERY","VENC_ACQUIRE","VENC_RELEASE","RTSP_STEP","RTSP_PUSH","IPC","HEALTH","WATCHDOG","SEQUENCE","MEDIA_CLOSE","APP_EXIT","CLOCK","MPP_QUERY_VI","MPP_QUERY_AE","MPP_QUERY_WB"};
     return stage<sizeof names/sizeof names[0]?names[stage]:"UNKNOWN";
 }
 void flight_context(uint64_t sequence,uint64_t frame){if(active){STORE(&current_sequence,sequence);STORE(&current_frame,frame);}}

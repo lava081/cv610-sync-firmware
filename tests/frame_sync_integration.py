@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from rtsp_gate_integration import Client
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -47,6 +49,7 @@ def exercise(arch):
     with tempfile.TemporaryDirectory(prefix='cam-sync-pair-') as tmp:
         tmp = Path(tmp)
         running = []
+        clients = []
         try:
             for name in ['a', 'b']:
                 directory = tmp / name
@@ -54,7 +57,8 @@ def exercise(arch):
                 fixture = directory / 'fixture.annexb'
                 fixture.write_bytes(b'\0\0\0\1\x65' + b'\x77' * 100)
                 conf = directory / 'camera.conf'
-                conf.write_text(f'rtsp_port={port()}\nfps=25\nwatchdog=0\n')
+                server_port = port()
+                conf.write_text(f'rtsp_port={server_port}\nfps=25\nwatchdog=0\n')
                 deploy = directory / 'deploy.json'
                 deploy.write_text(json.dumps({
                     'network': {'interface': 'lo', 'ip': '127.0.0.1', 'netmask': '255.0.0.0', 'gateway': '0.0.0.0'},
@@ -70,6 +74,17 @@ def exercise(arch):
                     assert proc.poll() is None, (directory / 'stderr').read_text()
                     assert time.monotonic() < deadline
                     time.sleep(.02)
+                # The control socket is created just before the RTSP listener.
+                while True:
+                    try:
+                        client = Client(server_port, 'tcp')
+                        break
+                    except ConnectionRefusedError:
+                        assert proc.poll() is None, (directory / 'stderr').read_text()
+                        assert time.monotonic() < deadline
+                        time.sleep(.02)
+                client.play()
+                clients.append(client)
                 # Desynchronize process launch deliberately; no synchronized start() call.
                 time.sleep(.13)
             for _, directory, _ in running:
@@ -78,6 +93,8 @@ def exercise(arch):
                 assert state['frame_sync_state'] == 'WAIT_CLOCK' and not state['frame_sync_valid']
                 frame = control(directory / 'ctl.sock', 'frame')
                 assert not frame['frame_sync_valid'] and frame['send_timestamp_ns'] == 0
+            for client in clients:
+                client.quiet()
 
             deadline = time.monotonic() + 25
             while True:
@@ -125,8 +142,79 @@ def exercise(arch):
                 assert not frame['frame_sync_valid'] and not frame['timestamp_valid']
                 assert frame['send_timestamp_ns'] == 0
 
+            # Drain already queued packets, then check the actual RTSP socket,
+            # not just metadata: stale PTP must close media admission too.
+            for client in clients:
+                while client.packet(.03) is not None:
+                    pass
+                client.quiet()
+
+            # A recovered GM requalifies the same running service. No reload,
+            # restart, threshold change or unsynchronized fallback is allowed.
+            initial = [control(d / 'ctl.sock', 'status') for _, d, _ in running]
+            deadline = time.monotonic() + 25
+            while True:
+                for proc, directory, _ in running:
+                    assert proc.poll() is None, (directory / 'stderr').read_text()
+                    evidence(directory)
+                states = [control(d / 'ctl.sock', 'status') for _, d, _ in running]
+                if all(s['frame_sync_state'] == 'LOCKED_ESTIMATED' and s['frame_sync_valid'] for s in states):
+                    break
+                assert time.monotonic() < deadline, states
+                time.sleep(.10)
+            for before, after, client, (_, directory, _) in zip(initial, states, clients, running):
+                assert after['uptime_ns'] > before['uptime_ns']
+                assert after['frames_encoded'] > before['frames_encoded']
+                frame = control(directory / 'ctl.sock', 'frame')
+                assert frame['frame_sync_valid'] and frame['timestamp_valid']
+                assert frame['send_timestamp_ns'] > 0
+                resumed = client.access_unit()
+                # Fixture is an IDR access unit: the socket resumes with random
+                # access only after both PTP and capture-phase qualification.
+                assert all((packet[12] & 31) == 5 for packet in resumed)
+
+            # Model reboot's media-process boundary using the same persisted
+            # files. Runtime PTP evidence is deliberately absent on startup.
+            proc, directory, log = running[0]
+            clients[0].close()
+            proc.terminate()
+            proc.wait(timeout=5)
+            (directory / 'ptp.state').unlink()
+            replacement = subprocess.Popen(proc.args, stderr=log)
+            running[0] = (replacement, directory, log)
+            deadline = time.monotonic() + 5
+            while not (directory / 'ctl.sock').exists():
+                assert replacement.poll() is None, (directory / 'stderr').read_text()
+                assert time.monotonic() < deadline
+                time.sleep(.02)
+            server_port = int((directory / 'camera.conf').read_text().splitlines()[0].split('=')[1])
+            while True:
+                try:
+                    clients[0] = Client(server_port, 'tcp')
+                    break
+                except ConnectionRefusedError:
+                    assert replacement.poll() is None
+                    assert time.monotonic() < deadline
+                    time.sleep(.02)
+            clients[0].play()
+            clients[0].quiet()
+            assert control(directory / 'ctl.sock', 'status')['frame_sync_state'] == 'WAIT_CLOCK'
+            deadline = time.monotonic() + 25
+            while True:
+                evidence(directory)
+                state = control(directory / 'ctl.sock', 'status')
+                if state['frame_sync_state'] == 'LOCKED_ESTIMATED' and state['frame_sync_valid']:
+                    break
+                assert replacement.poll() is None, (directory / 'stderr').read_text()
+                assert time.monotonic() < deadline, state
+                time.sleep(.10)
+            assert control(directory / 'ctl.sock', 'frame')['send_timestamp_ns'] > 0
+            assert all((packet[12] & 31) == 5 for packet in clients[0].access_unit())
+
             assert hashlib.sha256(binary.read_bytes()).digest() == original_binary
         finally:
+            for client in clients:
+                client.close()
             for proc, directory, log in running:
                 proc.terminate()
                 try:
@@ -135,7 +223,7 @@ def exercise(arch):
                     proc.kill()
                     proc.wait(timeout=3)
                 log.close()
-    print(f'PASS paired frame synchronization {arch}: independent mock services, common UTC IDs, actual control-loop/gating IPC, PTP-loss gating (no physical precision claim)')
+    print(f'PASS paired frame synchronization {arch}: independent mock services, common UTC IDs, actual control-loop/RTSP loss gating, automatic qualified recovery and persisted-config restart (no physical precision claim)')
 
 
 if __name__ == '__main__':

@@ -212,10 +212,13 @@ int media_command(struct media *m,const char *cmd){
 }
 void media_health(struct media *m,struct media_health *h){
     ot_vi_pipe_status vi;ot_isp_exp_info exp;ot_isp_wb_info wb;
-    m->health.sensor_ok=!ss_mpi_vi_query_pipe_status(0,&vi)&&vi.enable;
+    flight_record(FR_MPP_QUERY_VI,FR_ENTER,0);int vi_result=ss_mpi_vi_query_pipe_status(0,&vi);flight_record(FR_MPP_QUERY_VI,FR_EXIT,vi_result);
+    m->health.sensor_ok=!vi_result&&vi.enable;
     if(m->health.sensor_ok){m->health.capture_drops=vi.lost_frame_cnt;m->health.captured=vi.interrupt_cnt;}
-    m->health.isp_ok=!ss_mpi_isp_query_exposure_info(0,&exp);
+    flight_record(FR_MPP_QUERY_AE,FR_ENTER,0);int ae_result=ss_mpi_isp_query_exposure_info(0,&exp);flight_record(FR_MPP_QUERY_AE,FR_EXIT,ae_result);
+    m->health.isp_ok=!ae_result;
     if(m->health.isp_ok){m->health.exposure_us=exp.exp_time;m->health.gain_q10=exp.a_gain;}
-    if(!ss_mpi_isp_query_wb_info(0,&wb))m->health.color_temp=wb.color_temp;
+    flight_record(FR_MPP_QUERY_WB,FR_ENTER,0);int wb_result=ss_mpi_isp_query_wb_info(0,&wb);flight_record(FR_MPP_QUERY_WB,FR_EXIT,wb_result);
+    if(!wb_result)m->health.color_temp=wb.color_temp;
     *h=m->health;
 }

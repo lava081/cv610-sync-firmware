@@ -129,6 +129,8 @@ RTSP URL 为 `rtsp://ADDRESS:PORT/live`，单路 H.264 或 H.265，最多 4 个�
 
 默认 `gate_unsynced=true`：UTC 或 GPIO 外参考尚未锁定、失锁或当前帧未满足同步条件时，连续采集、编码和诊断仍继续，RTSP 不输出这些帧。门控重新开放时请求 IDR，并从随机访问帧恢复输出。`send_timestamp_ns=0` 表示此帧尚未交给视频传输层，包括被门控或等待 IDR 的帧。设为 false 可输出未对齐的诊断视频，但不会把其 `frame_sync_valid` 标成 true。
 
+服务重启或设备复位后，自动读取 `/data/config/camera.conf` 和 `/data/config/deploy.json`，重新获取授时和采集相位资格；UTC 模式须先取得有效 PTP 锁定，再取得连续合格的采集相位帧，才自动恢复视频，无需人工重启服务。等待期间 RTSP 连接和 PLAY 可以成功，但没有视频 RTP；查看 `sync_state`、`frame_sync_state` 和 `frame_sync_valid` 区分等待授时、等待相位收敛与视频故障。播放器应在断线后自动重连，等待新的随机访问帧。`/run` 中的临时配置会随设备复位消失，不会覆盖上述持久配置或改变默认同步要求。
+
 `tolerance_us=50` 是可配置的相位残差控制目标，不是软件 PTP 的绝对精度承诺，也不是跨摄像头曝光时差已达到 50 微秒的证明。当前 Sensor 模式的行周期、可调帧率范围、时钟误差、采集时间关联及曝光标定都会影响可达到的精度。达到 Sensor 帧率上限时没有任意加速余量，状态会反映控制限制。
 
 MPP VENC PTS 按微秒约定映射 RTP 媒体时钟。原始值始终保留。VI 帧 PTS 与 VENC PTS 精确匹配后，通过 MPP 当前时基与本机时钟采样计算采集参考时间。`capture_pts_assumed=1` 时明确标记 `capture_assumed=true`、`timestamp_source=VI_PTS_ASSUMED_CAPTURE`；只有 PTP LOCKED 且映射有效时才标记 UTC 有效。不确定性计入时基采样预算与曝光时长。该标记表示在所列假设下的时间映射有效，不代表曝光精度经过台架标定。

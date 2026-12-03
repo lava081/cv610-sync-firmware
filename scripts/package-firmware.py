@@ -22,7 +22,7 @@ from kernel_abi import kernel_image_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev5'
+VERSION = '0.1.0-dev6'
 DIAGNOSTIC_MAX_BYTES = 4 * 1024 * 1024
 PROGRAMS = ('camera_service', 'camera_ctl', 'camera_latency', 'camera_netprobe',
             'camera_diagnostics', 'camera_flight_dump')

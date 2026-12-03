@@ -35,7 +35,8 @@ _Static_assert(__atomic_always_lock_free(8,0),"flight requires lock-free aligned
 enum flight_stage {
     FR_BOOT=1,FR_MEDIA_INIT,FR_LOOP,FR_VI_ACQUIRE,FR_VI_RELEASE,
     FR_VENC_QUERY,FR_VENC_ACQUIRE,FR_VENC_RELEASE,FR_RTSP_STEP,FR_RTSP_PUSH,
-    FR_IPC,FR_HEALTH,FR_WATCHDOG,FR_SEQUENCE,FR_MEDIA_CLOSE,FR_APP_EXIT,FR_CLOCK
+    FR_IPC,FR_HEALTH,FR_WATCHDOG,FR_SEQUENCE,FR_MEDIA_CLOSE,FR_APP_EXIT,FR_CLOCK,
+    FR_MPP_QUERY_VI,FR_MPP_QUERY_AE,FR_MPP_QUERY_WB
 };
 enum flight_kind {FR_ENTER=1,FR_EXIT,FR_ERROR,FR_STOP,FR_EXIT_NORMAL,FR_EXIT_FAILURE};
 int flight_open(const char *path,const char *config,const char *boot_id);
