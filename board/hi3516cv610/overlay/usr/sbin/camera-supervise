@@ -8,7 +8,7 @@ while :; do
         continue
     fi
     start=$(cut -d. -f1 /proc/uptime)
-    camera_service -c /data/config/camera.conf >> /tmp/log/camera.log 2>&1 &
+    camera_service -c /data/config/camera.conf --deploy /data/config/deploy.json >> /tmp/log/camera.log 2>&1 &
     child=$!
     misses=0
     while kill -0 "$child" 2>/dev/null; do

@@ -3,13 +3,17 @@
 while :; do
     if [ -S /run/camera/ptp4l ] && [ -f /run/camera/ptp4l.conf ]; then
         # pmc is bounded so a failed management socket cannot hang the observer.
-        timeout 3 pmc -u -b 0 -f /run/camera/ptp4l.conf 'GET PORT_DATA_SET' 'GET TIME_STATUS_NP' 'GET TIME_PROPERTIES_DATA_SET' > /run/camera/pmc.out 2>/dev/null
+        # Discard incomplete/failed command output; never re-publish stale evidence.
+        if ! timeout 3 pmc -u -b 0 -f /run/camera/ptp4l.conf 'GET PORT_DATA_SET' 'GET TIME_STATUS_NP' 'GET TIME_PROPERTIES_DATA_SET' > /run/camera/pmc.out 2>/dev/null; then
+            : > /run/camera/pmc.out
+        fi
         mono=$(awk '{printf "%.0f",$1*1000000000}' /proc/uptime)
         awk -v mono="$mono" '
           $1=="portState" && $2=="SLAVE" {slave=1}
           $1=="gmPresent" && $2=="true" {gm=1}
           $1=="master_offset" && $2 ~ /^-?[0-9]+$/ {offset=$2; have=1}
           $1=="currentUtcOffsetValid" && $2=="1" {utc=1}
+          # The sixth field is a residual estimate, not a proven absolute error bound.
           END {if(have) printf "%s %d %s 2000000 %d %.0f\n",mono,slave&&gm,offset,utc,(offset<0?-offset:offset)}
         ' /run/camera/pmc.out > /run/camera/ptp.state.tmp
         mv /run/camera/ptp.state.tmp /run/camera/ptp.state

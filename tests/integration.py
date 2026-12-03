@@ -102,7 +102,10 @@ def exercise(arch, codec):
                 while True:
                     try:
                         info = control(sock, 'status')
-                        break
+                        if info['frames_encoded'] > 0:
+                            break
+                        assert time.monotonic() < deadline
+                        time.sleep(.02)
                     except (ConnectionRefusedError, FileNotFoundError):
                         assert proc.poll() is None, (tmp / 'stderr').read_text()
                         assert time.monotonic() < deadline

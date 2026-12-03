@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Build private dev1 application/rootfs artifacts; never touch a target device.
+"""Build private development application/rootfs artifacts; never touch a target device.
 
-SPI NAND geometry is fixed to W25N01GV. Partition offsets are intentionally
-absent: images are candidates until a real board profile identifies the target.
+NAND images contain no OOB and follow geometry, not manufacturer identities.
+Partition offsets are absent: the target must be selected explicitly at flashing.
 """
 import argparse
 import hashlib
@@ -13,10 +13,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import tarfile
+from flash_geometry import CAPACITY_LIMIT, load_geometry
+from kernel_abi import factory_module_abi, kernel_image_identity, validate_factory_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 EPOCH = 1796227200
-VERSION = '0.1.0-dev1'
+VERSION = '0.1.0-dev2'
 
 
 def sha(path):
@@ -52,14 +54,41 @@ def archive(src, dst):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--volume-mib', type=int, default=16, help='UBI logical volume template only; not a partition claim')
+    parser.add_argument('--geometry-from', type=Path, help='MTD/UBI JSON produced by telnet-deploy.py probe')
+    parser.add_argument('--ubi-device', help='select ubiN when a probe contains several UBI devices')
     args = parser.parse_args()
+    module_abi = factory_module_abi(ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
+    kernel = ROOT / 'build/kernel-built/uImage'
+    kernel_identity = None
+    if kernel.is_file():
+        kernel_identity = kernel_image_identity(kernel)
+        validate_factory_modules(kernel_identity, ROOT / 'rootfs/komod', ROOT / 'board/hi3516cv610/modules.list')
+        release_file = ROOT / 'build/kernel-built/kernel-release'
+        if not release_file.is_file() or release_file.read_text().strip() != kernel_identity['kernel_release']:
+            raise SystemExit('kernel-release metadata does not match the actual FIT kernel')
+        abi_file = ROOT / 'build/kernel-built/module-vermagic'
+        identity_file = ROOT / 'build/kernel-built/kernel-identity.json'
+        if not abi_file.is_file() or abi_file.read_text().strip() != kernel_identity['module_vermagic']:
+            raise SystemExit('module-vermagic metadata does not match the actual FIT kernel')
+        if not identity_file.is_file() or json.loads(identity_file.read_text()) != kernel_identity:
+            raise SystemExit('kernel identity record does not match the actual FIT kernel')
     if not 16 <= args.volume_mib <= 112:
         parser.error('volume template must fit NAND with room for existing firmware')
-    flash_bytes = 128 * 1024 * 1024
-    bad_block_pebs = 21  # ceil(1024 * 2%), conservative offline allowance
-    volume_lebs = (args.volume_mib * 1024 * 1024 + 126975) // 126976
-    minimum_ubi_partition_bytes = (volume_lebs + bad_block_pebs + 4) * 131072
-    if minimum_ubi_partition_bytes > flash_bytes:
+    try:
+        geometry = load_geometry(args.geometry_from, args.ubi_device)
+    except (ValueError, KeyError, OSError) as error:
+        parser.error(str(error))
+    flash_bytes = CAPACITY_LIMIT
+    page, minimum, erase = geometry['page_bytes'], geometry['min_io_bytes'], geometry['erase_bytes']
+    leb, vid = geometry['ubi_leb_bytes'], geometry['ubi_vid_offset']
+    bad_block_pebs = ((flash_bytes // erase) * 2 + 99) // 100
+    # This is the UBIFS resize ceiling, not a physical volume allocation. UBI
+    # itself owns metadata/bad-block reservations; do not bake one device's
+    # current reserve count into the reusable filesystem image.
+    max_leb_count = flash_bytes // erase
+    volume_lebs = (args.volume_mib * 1024 * 1024 + leb - 1) // leb
+    minimum_ubi_partition_bytes = (volume_lebs + bad_block_pebs + 4) * erase
+    if minimum_ubi_partition_bytes > min(flash_bytes, geometry.get('partition_bytes', flash_bytes)):
         parser.error('UBI volume plus metadata/bad-block reserve exceeds physical flash')
     for path in ['build/arm/camera_service', 'build/arm/camera_ctl', 'build/system/images/rootfs.tar']:
         if not (ROOT / path).is_file():
@@ -125,7 +154,8 @@ def main():
     busybox = subprocess.check_output(['qemu-arm', '-L', str(stage), str(stage / 'bin/busybox'), '--list'], text=True).split()
     for applet in ['telnetd', 'login', 'sha256sum', 'mount', 'pivot_root', 'base64', 'ntpd', 'timeout',
                    'awk', 'sed', 'cut', 'wc', 'tail', 'logger', 'syslogd', 'klogd', 'ifconfig', 'route',
-                   'hostname', 'du', 'df', 'cp', 'mv', 'sync', 'stty', 'pidof', 'tar', 'zcat', 'logread']:
+                   'hostname', 'du', 'df', 'cp', 'mv', 'sync', 'stty', 'pidof', 'tar', 'zcat', 'logread',
+                   'od', 'dd', 'tr', 'cat']:
         if applet not in busybox:
             raise SystemExit(f'required BusyBox applet missing: {applet}')
     for p in stage.rglob('*'):
@@ -133,18 +163,19 @@ def main():
             os.utime(p, (EPOCH, EPOCH))
     os.utime(stage, (EPOCH, EPOCH))
     archive(stage, out / 'rootfs.tar.gz')
-    run('mkfs.jffs2', '-l', '-n', '-e', '131072', '-s', '2048', '-r', stage, '-o', out / 'rootfs.nand.jffs2')
-    # 2 KiB pages and no subpage writes => VID at 2 KiB, data at 4 KiB.
-    # max_leb_cnt is a ceiling, not a declaration of the actual root partition.
-    run('mkfs.ubifs', '-m', '2048', '-e', '126976', '-c', '1000', '-r', stage, '-o', out / 'rootfs.ubifs')
+    run('mkfs.jffs2', '-l', '-n', '-e', erase, '-s', page, '-r', stage, '-o', out / 'rootfs.nand.jffs2')
+    # EC headers from the probe supply actual VID/data offsets. OOB and ECC
+    # remain the NAND driver's responsibility and are never copied into images.
+    run('mkfs.ubifs', '-m', minimum, '-e', leb, '-c', max_leb_count, '-r', stage, '-o', out / 'rootfs.ubifs')
     cfg = out / 'ubinize-template.cfg'
     cfg.write_text('[rootfs]\nmode=ubi\nimage='+str(out / 'rootfs.ubifs')+'\nvol_id=0\nvol_type=dynamic\nvol_name=ubifs\nvol_size='+str(args.volume_mib)+'MiB\nvol_flags=autoresize\n')
-    run('ubinize', '-o', out / 'rootfs.ubi', '-m', '2048', '-p', '131072', '-s', '2048', '-O', '2048', cfg)
+    subpage = min(minimum, vid & -vid)
+    run('ubinize', '-o', out / 'rootfs.ubi', '-m', minimum, '-p', erase, '-s', subpage, '-O', vid, cfg)
     for name in ['rootfs.nand.jffs2', 'rootfs.ubifs', 'rootfs.ubi']:
         size = (out / name).stat().st_size
         if size > flash_bytes:
-            raise SystemExit(f'{name} is {size} bytes: exceeds W25N01GV capacity')
-    if (out / 'rootfs.ubifs').stat().st_size > volume_lebs * 126976:
+            raise SystemExit(f'{name} is {size} bytes: exceeds 128 MiB firmware capacity')
+    if (out / 'rootfs.ubifs').stat().st_size > volume_lebs * leb:
         raise SystemExit('UBIFS image exceeds the configured UBI logical volume')
     # Make the shipped recipe relocatable after ubinize has consumed the path.
     cfg.write_text(cfg.read_text().replace(str(out / 'rootfs.ubifs'), 'rootfs.ubifs'))
@@ -169,7 +200,6 @@ def main():
             copy(ROOT / 'md' / name, out / name)
     copy(ROOT / 'docs/interfaces.md', out / 'interfaces.md')
     copy(ROOT / 'LICENSE', out / 'PROJECT-LICENSE')
-    kernel = ROOT / 'build/kernel-built/uImage'
     if kernel.is_file():
         if kernel.stat().st_size > 4 * 1024 * 1024:
             raise SystemExit('reference kernel exceeds the 4 MiB reference-board kernel budget')
@@ -177,6 +207,8 @@ def main():
             raise SystemExit('root volume + reference kernel + 1 MiB boot reserve exceed flash capacity')
         copy(kernel, out / 'kernel-reference.uImage')
         copy(ROOT / 'build/kernel-built/.config', out / 'kernel-reference.config')
+        copy(ROOT / 'build/kernel-built/kernel-release', out / 'kernel-reference.release')
+        copy(ROOT / 'build/kernel-built/module-vermagic', out / 'kernel-reference.module-vermagic')
         run('dtc', '-I', 'dtb', '-O', 'dts', '-o', out / 'kernel-reference.dts', ROOT / 'build/kernel-built/arch/arm/boot/dts/hi3516cv610-demb.dtb')
     if (ROOT / 'build/system/legal-info').is_dir():
         shutil.copytree(ROOT / 'build/system/legal-info', out / 'legal-info', dirs_exist_ok=True)
@@ -185,6 +217,8 @@ def main():
         if kernel.is_file():
             with (out / 'legal-info/kernel-source.tar.gz').open('wb') as archive_file:
                 subprocess.run(['git', '-C', str(ROOT / 'third_party/linux-cv610'), 'archive', '--format=tar.gz', 'HEAD'], stdout=archive_file, check=True)
+            shutil.copytree(ROOT / 'board/hi3516cv610/patches/linux', out / 'legal-info/kernel-patches', dirs_exist_ok=True)
+            copy(ROOT / 'build/kernel-built/kernel-patches.SHA256SUMS', out / 'legal-info/kernel-patches.SHA256SUMS')
     copy(ROOT / 'third_party/mpp-sdk/LICENSE', out / 'license-evidence/SDK-repository-LICENSE')
     if (ROOT / 'build/reports/elf-evidence.json').is_file():
         copy(ROOT / 'build/reports/elf-evidence.json', out / 'elf-evidence.json')
@@ -195,19 +229,31 @@ def main():
                 'factory_ip': '192.168.1.168', 'telnet_port': 23, 'factory_configuration_modified': False,
                 'deployment_ip_default': json.loads((ROOT / 'deploy.json').read_text())['network']['ip'],
                 'deployment_config_runtime': True,
-                'flash': {'model': 'W25N01GVZEIG', 'capacity_bytes': 134217728, 'page_bytes': 2048,
-                          'oob_bytes': 64, 'erase_bytes': 131072, 'ubi_vid_offset': 2048, 'ubi_leb_bytes': 126976,
+                'flash': {**geometry, 'model_policy': 'read-mtd-ubi-geometry', 'capacity_bytes': flash_bytes,
+                          'image_contains_oob': False, 'nand_ecc_owner': 'target-kernel-driver',
+                          'ubifs_max_leb_count': max_leb_count,
                           'ubi_volume_template_mib': args.volume_mib, 'partition_layout_verified': False},
                 'flash_capacity_check': {'passed': True, 'capacity_bytes': flash_bytes,
                                         'minimum_ubi_partition_bytes': minimum_ubi_partition_bytes,
                                         'bad_block_reserve_pebs': bad_block_pebs,
                                         'whole_flash_layout_check': 'PENDING_REAL_BOARD_PROFILE'},
                 'kernel_image_included': kernel.is_file(), 'bootloader_image_included': False,
-                'module_kernel_abi': '5.10.221',
+                'module_kernel_abi': module_abi,
                 'sdk_dependency': json.loads((ROOT / 'configs/dependencies.lock.json').read_text())['git'][0],
                 'source_sha256': {p: sha(ROOT / p) for p in source_files if (ROOT / p).is_file()},
                 'artifacts': {p.name: {'sha256': sha(p), 'size': p.stat().st_size}
                               for p in out.iterdir() if p.is_file() and p.name not in ['manifest.json', 'SHA256SUMS']}}
+    manifest['kernel_variants'] = {}
+    if kernel.is_file():
+        manifest['kernel_variants']['normal'] = {
+            'image': 'kernel-reference.uImage', 'default': True, 'preempt_model': 'PREEMPT_NONE',
+            'kernel_release': kernel_identity['kernel_release'], 'module_vermagic': kernel_identity['module_vermagic'],
+            'size': kernel.stat().st_size, 'sha256': sha(kernel)}
+    rt = out / 'rt-kernel/kernel-rt.uImage'
+    rt_info = out / 'rt-kernel/variant.json'
+    if rt.is_file() and rt_info.is_file():
+        manifest['kernel_variants']['preempt_rt'] = json.loads(rt_info.read_text())
+        manifest['kernel_variants']['preempt_rt'].update(default=False, size=rt.stat().st_size, sha256=sha(rt))
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     files = sorted(p for p in out.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
     (out / 'SHA256SUMS').write_text(''.join(sha(p)+'  '+str(p.relative_to(out))+'\n' for p in files))

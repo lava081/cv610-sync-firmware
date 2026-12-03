@@ -36,6 +36,7 @@ static int isp_apply(const struct cam_config *c){
     if(ss_mpi_isp_get_exposure_attr(0,&ae)||ss_mpi_isp_get_wb_attr(0,&wb)||ss_mpi_isp_get_csc_attr(0,&csc)||
        ss_mpi_isp_get_drc_attr(0,&drc)||ss_mpi_isp_get_nr_attr(0,&nr)||ss_mpi_isp_get_sharpen_attr(0,&sharp)||ss_mpi_isp_get_dehaze_attr(0,&dehaze))return -1;
     ae.op_type=c->ae_auto?OT_OP_MODE_AUTO:OT_OP_MODE_MANUAL;ae.bypass=TD_FALSE;
+    if(strcmp(c->frame_sync,"off"))ae.auto_attr.ae_mode=OT_ISP_AE_MODE_FIX_FRAME_RATE;
     ae.manual_attr.exp_time_op_type=ae.manual_attr.a_gain_op_type=ae.manual_attr.d_gain_op_type=ae.manual_attr.ispd_gain_op_type=OT_OP_MODE_MANUAL;
     ae.manual_attr.exp_time=c->exposure_us;ae.manual_attr.a_gain=c->gain_q10;ae.manual_attr.d_gain=ae.manual_attr.isp_d_gain=1024;
     wb.op_type=c->awb_auto?OT_OP_MODE_AUTO:OT_OP_MODE_MANUAL;wb.bypass=TD_FALSE;
@@ -113,6 +114,7 @@ struct media *media_open(const struct cam_config *c,const char *fixture){
     CHECK(sample_comm_sys_init_with_vb_supplement(&vb,OT_VB_SUPPLEMENT_BNR_MOT_MASK));m->sys=1;
     CHECK(sample_comm_vi_set_vi_vpss_mode(OT_VI_ONLINE_VPSS_OFFLINE,OT_VI_AIISP_MODE_DEFAULT));
     sample_comm_vi_get_default_vi_cfg(sns,&m->vi);
+    if(strcmp(c->frame_sync,"off"))m->vi.pipe_info[0].isp_info.isp_pub_attr.frame_rate=(td_float)c->fps;
     m->vi.pipe_info[0].chn_info[0].chn_attr.depth=2;
     m->vi.pipe_info[0].pipe_attr.compress_mode=OT_COMPRESS_MODE_NONE;
     CHECK(sample_comm_vi_start_vi(&m->vi));m->vi_started=1;
@@ -124,13 +126,20 @@ struct media *media_open(const struct cam_config *c,const char *fixture){
     channels.chn_attr[0].width=c->width;channels.chn_attr[0].height=c->height;
     channels.chn_attr[0].depth=1;
     channels.chn_attr[0].frame_rate.src_frame_rate=30;channels.chn_attr[0].frame_rate.dst_frame_rate=c->fps;
+    if(strcmp(c->frame_sync,"off"))channels.chn_attr[0].frame_rate.src_frame_rate=channels.chn_attr[0].frame_rate.dst_frame_rate=-1;
     channels.chn_attr[0].mirror_en=c->mirror;channels.chn_attr[0].flip_en=c->flip;
     CHECK(sample_common_vpss_start(0,&grp,&channels));m->vpss=1;
     CHECK(sample_comm_vi_bind_vpss(0,0,0,0));m->bound_vi=1;
     ot_venc_chn_attr a={0};int h265=!strcmp(c->codec,"h265");
     a.venc_attr.type=h265?OT_PT_H265:OT_PT_H264;a.venc_attr.max_pic_width=c->width;a.venc_attr.max_pic_height=c->height;
-    a.venc_attr.pic_width=c->width;a.venc_attr.pic_height=c->height;a.venc_attr.buf_size=CAM_MAX_FRAME;
+    a.venc_attr.pic_width=c->width;a.venc_attr.pic_height=c->height;
+    td_u32 minimum_stream=((c->width*c->height*3/4)+63U)&~63U;
+    a.venc_attr.buf_size=minimum_stream>CAM_MAX_FRAME?minimum_stream:CAM_MAX_FRAME;
     a.venc_attr.profile=h265?0:c->profile;a.venc_attr.is_by_frame=TD_TRUE;
+    /* The hardware requires a 70..100 reference-frame buffer ratio; zero
+     * initialization is not a valid default for either video encoder. */
+    if(h265)a.venc_attr.h265_attr.frame_buf_ratio=SAMPLE_FRAME_BUF_RATIO_DEFAULT;
+    else a.venc_attr.h264_attr.frame_buf_ratio=SAMPLE_FRAME_BUF_RATIO_DEFAULT;
     a.gop_attr.gop_mode=OT_VENC_GOP_MODE_NORMAL_P;a.gop_attr.normal_p.ip_qp_delta=2;
     if(h265){a.rc_attr.rc_mode=OT_VENC_RC_MODE_H265_CBR;a.rc_attr.h265_cbr=(ot_venc_h265_cbr){.gop=c->gop,.stats_time=1,.src_frame_rate=c->fps,.dst_frame_rate=c->fps,.bit_rate=c->bitrate_kbps};}
     else{a.rc_attr.rc_mode=OT_VENC_RC_MODE_H264_CBR;a.rc_attr.h264_cbr=(ot_venc_h264_cbr){.gop=c->gop,.stats_time=1,.src_frame_rate=c->fps,.dst_frame_rate=c->fps,.bit_rate=c->bitrate_kbps};}
@@ -162,6 +171,11 @@ int media_poll(struct media *m,struct media_frame *f){
     *f=(struct media_frame){.data=m->buffer,.size=at,.pts=pts,.capture_mono_ns=capture,.exposure_us=m->health.exposure_us,.capture_correlated=capture!=0};
     if(m->last_encoded_pts&&pts>m->last_encoded_pts){uint64_t period=1000000/m->config.fps,gap=pts-m->last_encoded_pts;if(gap>period+period/2)m->health.encode_drops+=gap/period-1;}m->last_encoded_pts=pts;return at?1:-1;
 }
+int media_capture_observation(struct media *m,struct capture_observation *observation){
+    if(!m->vi_count)return 0;
+    *observation=(struct capture_observation){.serial=m->vi_count,.monotonic_ns=m->vi_mono[(m->vi_count-1)%64]};
+    return observation->monotonic_ns!=0;
+}
 void media_release(struct media *m){if(m&&m->held){ss_mpi_venc_release_stream(0,&m->stream);m->held=0;}}
 void media_close(struct media *m){
     if(!m)return;media_release(m);
@@ -177,6 +191,12 @@ const char *media_name(void){return "hi3516cv610-mpp";}
 int media_apply(struct media *m,const struct cam_config *c){
     if(isp_apply(c))return -1;ot_vpss_chn_attr attr;if(ss_mpi_vpss_get_chn_attr(0,0,&attr))return -1;attr.mirror_en=c->mirror;attr.flip_en=c->flip;
     if(ss_mpi_vpss_set_chn_attr(0,0,&attr))return -1;m->config=*c;return 0;
+}
+int media_set_capture_rate(struct media *m,double fps){
+    if((strcmp(m->config.frame_sync,"software")&&strcmp(m->config.frame_sync,"external"))||fps<2.5||fps>30||fps*(m->config.exposure_us+500)>1000000.0)return -EINVAL;
+    ot_isp_pub_attr attr;if(ss_mpi_isp_get_pub_attr(0,&attr))return -EIO;
+    attr.frame_rate=(td_float)fps;
+    return ss_mpi_isp_set_pub_attr(0,&attr)?-EIO:0;
 }
 int media_command(struct media *m,const char *cmd){
     if(!strcmp(cmd,"idr"))return ss_mpi_venc_request_idr(0,TD_TRUE);
@@ -195,5 +215,6 @@ void media_health(struct media *m,struct media_health *h){
     if(m->health.sensor_ok){m->health.capture_drops=vi.lost_frame_cnt;m->health.captured=vi.interrupt_cnt;}
     m->health.isp_ok=!ss_mpi_isp_query_exposure_info(0,&exp);
     if(m->health.isp_ok){m->health.exposure_us=exp.exp_time;m->health.gain_q10=exp.a_gain;}
-    if(!ss_mpi_isp_query_wb_info(0,&wb))m->health.color_temp=wb.color_temp;*h=m->health;
+    if(!ss_mpi_isp_query_wb_info(0,&wb))m->health.color_temp=wb.color_temp;
+    *h=m->health;
 }

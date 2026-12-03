@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-struct media {uint8_t *data;size_t n;uint64_t next,seq;unsigned fps;struct cam_config config;struct media_health health;};
+struct media {uint8_t *data;size_t n;uint64_t next,seq,capture_mono;double fps;struct cam_config config;struct media_health health;};
 struct media *media_open(const struct cam_config *c,const char *fixture){
     if(!fixture)return NULL;FILE *f=fopen(fixture,"rb");if(!f)return NULL;
     struct media *m=calloc(1,sizeof *m);if(!m){fclose(f);return NULL;}
@@ -14,10 +14,24 @@ struct media *media_open(const struct cam_config *c,const char *fixture){
     if(!m->n||extra!=EOF){media_close(m);return NULL;}
     m->fps=c->fps;m->config=*c;m->next=cam_now(CLOCK_MONOTONIC);return m;
 }
-int media_poll(struct media *m,struct media_frame *f){uint64_t now=cam_now(CLOCK_MONOTONIC);if(now<m->next)return 0;m->next=now+1000000000ULL/m->fps;*f=(struct media_frame){.data=m->data,.size=m->n,.pts=++m->seq*1000000/m->fps,.capture_mono_ns=now-1000000,.exposure_us=m->config.exposure_us,.capture_correlated=1};m->health.captured++;m->health.last_capture_ns=now;return 1;}
+int media_poll(struct media *m,struct media_frame *f){
+    /* A full VI frame becomes observable after its readout interval. Keep
+     * the original capture deadline/PTS; delaying observation must not relabel
+     * an arbitrary frame as if it had been captured at a reference edge.
+     */
+    uint64_t period=(uint64_t)(1000000000.0/m->fps),now=cam_now(CLOCK_MONOTONIC);
+    if(now<m->next||now-m->next<period)return 0;
+    uint64_t captured=m->next;m->next+=period;
+    m->capture_mono=captured;m->seq++;
+    *f=(struct media_frame){.data=m->data,.size=m->n,.pts=captured/1000,.capture_mono_ns=captured,.exposure_us=m->config.exposure_us,.capture_correlated=1};m->health.captured++;m->health.last_capture_ns=now;return 1;
+}
+int media_capture_observation(struct media *m,struct capture_observation *observation){
+    if(!m->seq)return 0;*observation=(struct capture_observation){.serial=m->seq,.monotonic_ns=m->capture_mono};return 1;
+}
 void media_release(struct media *m){(void)m;}
 void media_close(struct media *m){if(m){free(m->data);free(m);}}
 const char *media_name(void){return "MOCK_TEST_ONLY";}
 int media_apply(struct media *m,const struct cam_config *c){m->config=*c;m->fps=c->fps;return 0;}
+int media_set_capture_rate(struct media *m,double fps){if(fps<2.5||fps>30)return -1;m->fps=45000.0/(unsigned)(45000.0/fps);return 0;}
 int media_command(struct media *m,const char *cmd){if(!strcmp(cmd,"idr"))return 0;if(!strcmp(cmd,"snapshot")){m->health.snapshot_state=2;return 0;}if(!strcmp(cmd,"raw")){m->health.raw_state=2;return 0;}return -1;}
 void media_health(struct media *m,struct media_health *h){*h=m->health;h->sensor_ok=h->isp_ok=1;h->exposure_us=m->config.exposure_us;h->gain_q10=m->config.gain_q10;h->color_temp=5000;}

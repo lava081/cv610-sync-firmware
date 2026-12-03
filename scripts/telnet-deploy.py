@@ -19,6 +19,7 @@ import socket
 import tarfile
 import time
 import uuid
+from flash_geometry import PROBE_COMMAND, parse_probe, refuse_mounted_volume, ubifs_geometry, validate_volume_image
 
 ROOT = Path(__file__).resolve().parents[1]
 IAC, WILL, WONT, DO, DONT, SB, SE = 255, 251, 252, 253, 254, 250, 240
@@ -126,7 +127,7 @@ def factory_password():
 def probe(t, args):
     commands = {
         'kernel': 'uname -a; cat /proc/cmdline',
-        'mtd': 'cat /proc/mtd; for p in /sys/class/mtd/mtd[0-9]*; do echo "$p"; for f in name size erasesize writesize oobsize; do echo "$f=$(cat "$p/$f")"; done; done',
+        'mtd': 'cat /proc/mtd; for p in /sys/class/mtd/mtd[0-9]*; do case "$p" in *ro) continue;; esac; [ -r "$p/size" ] || continue; echo "$p"; for f in name type size erasesize writesize oobsize; do echo "$f=$(cat "$p/$f")"; done; done',
         'mounts': 'cat /proc/mounts; df -k; ls -l /dev/ubi* 2>/dev/null || true',
         'ubi': 'command -v ubinfo >/dev/null && ubinfo -a || true',
         'network': 'ifconfig eth0; route -n',
@@ -136,6 +137,7 @@ def probe(t, args):
     }
     evidence = {'host': args.host, 'telnet_port': args.port, 'read_only': True,
                 'factory_configuration_modified': False, 'evidence': {k: t.run(v) for k, v in commands.items()}}
+    evidence['flash_profile'] = parse_probe(t.run(PROBE_COMMAND))
     dest = ROOT / 'build/board/target.json'
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest.write_text(json.dumps(evidence, indent=2) + '\n')
@@ -189,7 +191,7 @@ def deploy(t, args):
     if args.destination:
         if not re.fullmatch(r'/[A-Za-z0-9/_.-]+', args.destination):
             raise SystemExit('invalid persistent destination')
-        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev1')
+        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev2')
         print(result)
 
 
@@ -200,6 +202,18 @@ def flash_rootfs(t, args):
         raise SystemExit('expected a UBIFS volume image of at most 16 MiB')
     if not re.fullmatch(r'/dev/ubi\d+_\d+', args.volume):
         raise SystemExit('explicit /dev/ubiN_M required; partition numbers are never inferred')
+    try:
+        ubifs_geometry(data)
+        # Check the concrete current target before allocating RAM or uploading.
+        # The board-side validator repeats these checks immediately before write.
+        profile = parse_probe(t.run(PROBE_COMMAND))
+        geometry, volume, image = validate_volume_image(data, profile, args.volume)
+        refuse_mounted_volume(args.volume, volume['name'], t.run('cat /proc/mounts'), t.run('cat /proc/cmdline'))
+    except (ValueError, KeyError) as error:
+        raise SystemExit(str(error)) from error
+    print(f"MTD/UBI preflight: {geometry['mtd_device']}, page {geometry['page_bytes']}, "
+          f"erase {geometry['erase_bytes']}, min I/O {geometry['min_io_bytes']}, "
+          f"LEB {geometry['ubi_leb_bytes']}; image {image['leb_count']} LEBs")
     required_kib = (len(data)+1023)//1024 + 4096
     available = int(t.run("awk '/MemAvailable:/ {print $2}' /proc/meminfo").strip())
     if available < required_kib:

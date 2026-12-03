@@ -11,7 +11,7 @@ import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev1'
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'artifacts/cam-0.1.0-dev2'
 CAPACITY = 128 * 1024 * 1024
 
 
@@ -23,21 +23,28 @@ manifest = json.loads((OUT / 'manifest.json').read_text())
 for name in ['rootfs.ubi', 'rootfs.ubifs', 'rootfs.nand.jffs2', 'kernel-reference.uImage']:
     assert 0 < (OUT / name).stat().st_size <= CAPACITY, name
 assert manifest['flash_capacity_check']['minimum_ubi_partition_bytes'] <= CAPACITY
+geometry = manifest['flash']
+erase = geometry['erase_bytes']
+minimum = geometry.get('min_io_bytes', geometry['page_bytes'])
+vid_offset = geometry['ubi_vid_offset']
+data_offset = geometry.get('ubi_data_offset', erase - geometry['ubi_leb_bytes'])
+leb = geometry['ubi_leb_bytes']
 ubi = (OUT / 'rootfs.ubi').read_bytes()
-assert len(ubi) % 131072 == 0
-for offset in range(0, len(ubi), 131072):
-    peb = ubi[offset:offset+131072]
+assert len(ubi) % erase == 0
+for offset in range(0, len(ubi), erase):
+    peb = ubi[offset:offset+erase]
     assert peb[:4] == b'UBI#'
-    assert struct.unpack_from('>I', peb, 16)[0] == 2048
-    assert struct.unpack_from('>I', peb, 20)[0] == 4096
+    assert struct.unpack_from('>I', peb, 16)[0] == vid_offset
+    assert struct.unpack_from('>I', peb, 20)[0] == data_offset
     assert crc(peb[:60]) == struct.unpack_from('>I', peb, 60)[0]
-    vid = peb[2048:2112]
+    vid = peb[vid_offset:vid_offset+64]
     assert vid[:4] == b'UBI!' and crc(vid[:60]) == struct.unpack_from('>I', vid, 60)[0]
 fs = (OUT / 'rootfs.ubifs').read_bytes()
-assert len(fs) % 126976 == 0
+assert len(fs) % leb == 0
 magic, checksum, _, length = struct.unpack_from('<IIQI', fs)
 assert magic == 0x06101831 and length <= len(fs)
 assert crc(fs[8:length]) == checksum
+assert struct.unpack_from('<II', fs, 32) == (minimum, leb)
 with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
     names = {m.name.lstrip('./') for m in archive}
     assert 'usr/bin/camera_service-sim' not in names

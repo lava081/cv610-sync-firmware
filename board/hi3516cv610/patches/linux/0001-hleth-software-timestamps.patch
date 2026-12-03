@@ -1,0 +1,31 @@
+From: lava081 <lava081@163.com>
+Subject: [PATCH] net: hleth: provide software transmit timestamps
+
+The hleth transmit path does not service software timestamp requests and its
+ethtool operations do not describe timestamp support. Consequently LinuxPTP
+cannot use software timestamping on this interface. Timestamp packets before
+handing their DMA descriptors to hardware and report the generic software
+capabilities. No PHC or hardware timestamp capability is introduced.
+
+SPDX-License-Identifier: GPL-2.0-only
+
+--- a/drivers/net/ethernet/vendor/eth/hleth.c
++++ b/drivers/net/ethernet/vendor/eth/hleth.c
+@@ -1165,6 +1165,9 @@
+ 	atomic_add(skb->truesize, &priv->tx_skb_mem_occupied);
+ #endif
+ 
++	/* Timestamp before DMA handoff: completion may immediately free skb. */
++	skb_tx_timestamp(skb);
++
+ 	txq->dma_phys[txq->head] = addr;
+ 	txq->skb[txq->head] = skb;
+ 
+@@ -1521,6 +1524,7 @@
+ }
+ 
+ static struct ethtool_ops hleth_ethtools_ops = {
++	.get_ts_info = ethtool_op_get_ts_info,
+ 	.get_drvinfo = hleth_ethtools_get_drvinfo,
+ 	.get_link = hleth_ethtools_get_link,
+ 	.get_link_ksettings = phy_ethtool_get_link_ksettings,

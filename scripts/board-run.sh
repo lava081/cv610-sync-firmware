@@ -10,9 +10,9 @@ for process in sample_venc sample_uvc sample_kol camera_service; do
     fi
 done
 [ -d /sys/module/ot_venc ] || { echo 'Load the existing factory MPP modules first' >&2; exit 1; }
-mkdir -p /tmp/cam-dev1/run
+mkdir -p /run/camera-app
 export PATH="$PWD/bin:$PATH"
 camera_ctl -c ./camera.conf apply-deploy ./deploy.json
 echo 'Factory IP/accounts/boot config are preserved; RTSP uses port from ./camera.conf'
-echo 'Control: camera_ctl -s /tmp/cam-dev1/run/control.sock status'
-exec ./bin/camera_service -c ./camera.conf -s /tmp/cam-dev1/run/control.sock
+echo 'Control: camera_ctl -s /run/camera-app/control.sock status'
+exec ./bin/camera_service -c ./camera.conf --deploy ./deploy.json -s /run/camera-app/control.sock

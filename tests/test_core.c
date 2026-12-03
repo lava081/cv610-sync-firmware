@@ -33,8 +33,13 @@ int main(void){
     struct timeline t={0};struct frame_meta m;
     frame_stamp(&t,&m,1000000,50,&c);assert(m.seq==1&&m.capture_ns==0&&!m.valid&&m.rtp_ts==90000);
     frame_stamp(&t,&m,1033333,60,&c);assert(m.rtp_ts==92999);frame_stamp(&t,&m,1033333,70,&c);assert(m.discontinuity&&t.discontinuities==1&&m.seq==3);
+    struct timeline continuous={0};
+    frame_stamp(&continuous,&m,1000000,600,&c);
+    frame_stamp(&continuous,&m,11000000,700,&c);assert(!m.discontinuity);
+    frame_stamp(&continuous,&m,21000001,800,&c);assert(m.discontinuity&&continuous.discontinuities==1);
     char json[2048];frame_json(json,sizeof json,&m,"test","boot");assert(strstr(json,"\"timestamp_valid\":false"));
+    assert(strstr(json,"\"clock_uncertainty_estimated\":true")&&strstr(json,"\"clock_error_bound_valid\":false"));
     struct cam_config cfg,reloaded;config_defaults(&cfg);assert(config_set(&cfg,"fps","0"));assert(config_set(&cfg,"codec","jpeg"));assert(config_set(&cfg,"ip","1;reboot"));assert(config_set(&cfg,"device_id","$(id)"));assert(config_set(&cfg,"wat","1"));assert(!config_set(&cfg,"fps","25"));
     char path[]="/tmp/cam-config-XXXXXX";int fd=mkstemp(path);assert(fd>=0);close(fd);assert(!config_save(path,&cfg));char err[256];assert(!config_load(path,&reloaded,err,sizeof err));assert(reloaded.fps==25);unlink(path);
-    puts("PASS core: RTP H264/H265 reassembly, marker, sequence wrap, PTP state, PTS regression, atomic config");return 0;
+    puts("PASS core: RTP H264/H265 reassembly, marker, sequence wrap, PTP state, PTS discontinuity, atomic config");return 0;
 }

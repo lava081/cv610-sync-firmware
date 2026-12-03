@@ -1,0 +1,27 @@
+diff --git a/kernel/osal/hi3516cv6xx/osal_device.c b/kernel/osal/hi3516cv6xx/osal_device.c
+index be0f700..65a4a0c 100755
+--- a/kernel/osal/hi3516cv6xx/osal_device.c
++++ b/kernel/osal/hi3516cv6xx/osal_device.c
+@@ -13,8 +13,7 @@
+ #include <linux/mm.h>
+ #include <linux/kmod.h>
+ #include <linux/freezer.h>
+-#include <linux/rwlock.h>
+-#include <linux/rwlock_types.h>
++#include <linux/spinlock.h>
+ #include <linux/arm-smccc.h>
+ #include "ot_osal.h"
+ #include "ot_media.h"
+diff --git a/kernel/osal/hi3516cv6xx/osal_rwlock.c b/kernel/osal/hi3516cv6xx/osal_rwlock.c
+index e5c64af..7f861fd 100644
+--- a/kernel/osal/hi3516cv6xx/osal_rwlock.c
++++ b/kernel/osal/hi3516cv6xx/osal_rwlock.c
+@@ -3,7 +3,7 @@
+  */
+ 
+ #include <linux/slab.h>
+-#include <linux/rwlock.h>
++#include <linux/spinlock.h>
+ #include "ot_osal.h"
+ 
+ int osal_rwlock_init(osal_rwlock *rw)

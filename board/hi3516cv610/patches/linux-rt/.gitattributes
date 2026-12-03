@@ -1,0 +1,2 @@
+# Preserve imported upstream diff text, including its context-line whitespace.
+0001-cv610-preempt-rt113.patch -whitespace

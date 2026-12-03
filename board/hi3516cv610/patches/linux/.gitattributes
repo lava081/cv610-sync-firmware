@@ -1,0 +1,2 @@
+# Unified-diff context prefixes can precede tabs and blank source lines.
+0001-hleth-software-timestamps.patch -whitespace

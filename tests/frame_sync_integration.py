@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Two independent mock services: UTC frame IDs, capture control and loss gating.
+
+Only observer evidence is injected. This never changes the host clock, connects
+an external device, or measures physical exposure/PTP accuracy.
+"""
+import hashlib
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def control(path, request, lines=False):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(3)
+        s.connect(str(path))
+        s.sendall((request + '\n').encode())
+        chunks = []
+        while part := s.recv(8192):
+            chunks.append(part)
+    data = b''.join(chunks)
+    return [json.loads(x) for x in data.splitlines()] if lines else json.loads(data)
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def evidence(directory):
+    staged = directory / 'ptp.state.tmp'
+    staged.write_text(f'{time.monotonic_ns()} 1 100 2000000 1 100\n')
+    staged.replace(directory / 'ptp.state')
+
+
+def exercise(arch):
+    prefix = [] if arch == 'host' else ['qemu-arm', '-L', str(ROOT / 'rootfs')]
+    binary = ROOT / ('build/host/camera_service' if arch == 'host' else 'build/arm/camera_service-sim')
+    original_binary = hashlib.sha256(binary.read_bytes()).digest()
+    with tempfile.TemporaryDirectory(prefix='cam-sync-pair-') as tmp:
+        tmp = Path(tmp)
+        running = []
+        try:
+            for name in ['a', 'b']:
+                directory = tmp / name
+                directory.mkdir()
+                fixture = directory / 'fixture.annexb'
+                fixture.write_bytes(b'\0\0\0\1\x65' + b'\x77' * 100)
+                conf = directory / 'camera.conf'
+                conf.write_text(f'rtsp_port={port()}\nfps=25\nwatchdog=0\n')
+                deploy = directory / 'deploy.json'
+                deploy.write_text(json.dumps({
+                    'network': {'interface': 'lo', 'ip': '127.0.0.1', 'netmask': '255.0.0.0', 'gateway': '0.0.0.0'},
+                    'capture': {'mode': 'synchronized', 'phase_us': 1000,
+                                'tolerance_us': 50, 'gate_unsynced': True, 'exposure_us': 10000}}))
+                log = (directory / 'stderr').open('wb')
+                proc = subprocess.Popen(prefix + [str(binary), '-c', str(conf), '--deploy', str(deploy),
+                                                   '-s', str(directory / 'ctl.sock'), '--fixture', str(fixture)],
+                                        stderr=log)
+                running.append((proc, directory, log))
+                deadline = time.monotonic() + 5
+                while not (directory / 'ctl.sock').exists():
+                    assert proc.poll() is None, (directory / 'stderr').read_text()
+                    assert time.monotonic() < deadline
+                    time.sleep(.02)
+                # Desynchronize process launch deliberately; no synchronized start() call.
+                time.sleep(.13)
+            for _, directory, _ in running:
+                state = control(directory / 'ctl.sock', 'status')
+                assert state['backend'] == 'MOCK_TEST_ONLY'
+                assert state['frame_sync_state'] == 'WAIT_CLOCK' and not state['frame_sync_valid']
+                frame = control(directory / 'ctl.sock', 'frame')
+                assert not frame['frame_sync_valid'] and frame['send_timestamp_ns'] == 0
+
+            deadline = time.monotonic() + 25
+            while True:
+                for proc, directory, _ in running:
+                    assert proc.poll() is None, (directory / 'stderr').read_text()
+                    evidence(directory)
+                states = [control(d / 'ctl.sock', 'status') for _, d, _ in running]
+                if all(s['frame_sync_state'] == 'LOCKED_ESTIMATED' and s['frame_sync_valid'] for s in states):
+                    break
+                assert time.monotonic() < deadline, states
+                time.sleep(.10)
+            # Collect matching IDs over more than a single frame.
+            for _ in range(8):
+                for _, d, _ in running:
+                    evidence(d)
+                time.sleep(.10)
+            pair = []
+            for _, directory, _ in running:
+                frames = control(directory / 'ctl.sock', 'frames 0', lines=True)[1:]
+                valid = {f['utc_frame_id']: f for f in frames if f['frame_sync_valid']}
+                assert valid
+                for f in valid.values():
+                    target = f['target_capture_timestamp_ns']
+                    expected = f['utc_frame_id'] // 25 * 1000000000 + f['utc_frame_id'] % 25 * 1000000000 // 25 + 1000000
+                    assert target == expected
+                    assert f['capture_timestamp_ns'] - target == f['capture_phase_error_ns']
+                    assert abs(f['capture_phase_error_ns']) <= 50000
+                    assert f['capture_assumed'] and f['timestamp_valid']
+                    assert f['send_timestamp_ns'] > 0
+                pair.append(valid)
+            common = pair[0].keys() & pair[1].keys()
+            assert len(common) >= 5
+            for frame_id in common:
+                a, b = pair[0][frame_id], pair[1][frame_id]
+                assert a['target_capture_timestamp_ns'] == b['target_capture_timestamp_ns']
+                assert abs(a['capture_timestamp_ns'] - b['capture_timestamp_ns']) <= 100000
+
+            for _, directory, _ in running:
+                (directory / 'ptp.state').unlink()
+            time.sleep(3.6)
+            for _, directory, _ in running:
+                state = control(directory / 'ctl.sock', 'status')
+                frame = control(directory / 'ctl.sock', 'frame')
+                assert state['frame_sync_state'] == 'WAIT_CLOCK' and not state['frame_sync_valid']
+                assert not frame['frame_sync_valid'] and not frame['timestamp_valid']
+                assert frame['send_timestamp_ns'] == 0
+
+            assert hashlib.sha256(binary.read_bytes()).digest() == original_binary
+        finally:
+            for proc, directory, log in running:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                log.close()
+    print(f'PASS paired frame synchronization {arch}: independent mock services, common UTC IDs, actual control-loop/gating IPC, PTP-loss gating (no physical precision claim)')
+
+
+if __name__ == '__main__':
+    exercise('host')
+    exercise('arm')

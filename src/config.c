@@ -16,7 +16,8 @@ void config_defaults(struct cam_config *c) {
         .width=1920,.height=1080,.fps=30,.bitrate_kbps=6000,.gop=30,.rtsp_port=554,
         .freeze_timeout_ms=5000,.watchdog=2,.ptp_mode="software",.rc_mode="cbr",.ae_auto=1,.exposure_us=10000,.gain_q10=1024,
         .awb_auto=1,.wb_r=256,.wb_g=256,.wb_b=256,.drc=1,.denoise=1,.sharpen=1,.brightness=50,.contrast=50,.saturation=50,
-        .low_delay=1,.profile=0,.jpeg_quality=80,.capture_pts_assumed=1,.gamma=1,.shading=1,.defect_pixel=1,.ldci=1};
+        .low_delay=1,.profile=0,.jpeg_quality=80,.capture_pts_assumed=1,.gamma=1,.shading=1,.defect_pixel=1,.ldci=1,
+        .frame_sync="off",.external_edge="rising",.frame_tolerance_us=50,.frame_sync_gate=1};
 }
 static int safe_id(const char *v, size_t max) {
     if(!*v || strlen(v)>=max) return 0;
@@ -32,6 +33,8 @@ int config_set(struct cam_config *c,const char *k,const char *v) {
     STR("codec",codec,!strcmp(v,"h264")||!strcmp(v,"h265"))
     STR("ptp_mode",ptp_mode,!strcmp(v,"software")||!strcmp(v,"off"))
     STR("rc_mode",rc_mode,!strcmp(v,"cbr")||!strcmp(v,"vbr"))
+    STR("frame_sync",frame_sync,!strcmp(v,"off")||!strcmp(v,"software")||!strcmp(v,"external"))
+    STR("external_edge",external_edge,!strcmp(v,"rising")||!strcmp(v,"falling"))
     STR("interface",interface,safe_id(v,16))
     STR("ip",ip,inet_pton(AF_INET,v,&addr)==1)
     STR("netmask",netmask,inet_pton(AF_INET,v,&addr)==1)
@@ -53,6 +56,9 @@ int config_set(struct cam_config *c,const char *k,const char *v) {
     NUM("capture_pts_assumed",capture_pts_assumed,0UL,1)
     NUM("wdr",wdr,0UL,1) NUM("gamma",gamma,0UL,1) NUM("shading",shading,0UL,1)
     NUM("defect_pixel",defect_pixel,0UL,1) NUM("ldci",ldci,0UL,1)
+    NUM("frame_phase_us",frame_phase_us,0UL,999999)
+    NUM("frame_tolerance_us",frame_tolerance_us,10,2000)
+    NUM("frame_sync_gate",frame_sync_gate,0UL,1)
 #undef NUM
     return -1;
 }
@@ -61,9 +67,19 @@ static char *trim(char *s) {
     char *e=s+strlen(s); while(e>s && isspace((unsigned char)e[-1])) *--e=0;
     return s;
 }
-static int valid(const struct cam_config *c){
-    return !(c->width&1)&&!(c->height&1)&&(c->ae_auto||c->exposure_us<=1000000/c->fps)&&
-           (!c->wdr||!strcmp(c->sensor,"sc450ai")||!strcmp(c->sensor,"sc500ai"));
+int config_validate(const struct cam_config *c){
+    if(!c->fps||c->fps>30||(c->width&1)||(c->height&1)||
+       (strcmp(c->external_edge,"rising")&&strcmp(c->external_edge,"falling"))||
+       (!c->ae_auto&&c->exposure_us>1000000/c->fps)||
+       (c->wdr&&strcmp(c->sensor,"sc450ai")&&strcmp(c->sensor,"sc500ai")))return -1;
+    if(!strcmp(c->frame_sync,"off"))return 0;
+    if(strcmp(c->sensor,"sc4336p")||c->wdr||c->ae_auto||c->fps<3||
+       c->exposure_us+500>=1000000/c->fps||!c->capture_pts_assumed||
+       (uint64_t)c->frame_phase_us*c->fps>=1000000||
+       (uint64_t)c->frame_tolerance_us*c->fps>=250000)return -1;
+    if(!strcmp(c->frame_sync,"external"))return 0;
+    if(strcmp(c->frame_sync,"software")||strcmp(c->ptp_mode,"software"))return -1;
+    return 0;
 }
 int config_load(const char *path,struct cam_config *c,char *err,size_t cap) {
     FILE *f=fopen(path,"r"); char line[256]; unsigned row=0;
@@ -76,13 +92,13 @@ int config_load(const char *path,struct cam_config *c,char *err,size_t cap) {
         if(config_set(c,trim(s),trim(e)))goto bad;
     }
     if(ferror(f))goto bad;
-    if(!valid(c))goto bad;
+    if(config_validate(c))goto bad;
     fclose(f); return 0;
 bad: snprintf(err,cap,"invalid configuration at %s:%u",path,row);fclose(f);return -1;
 }
 int config_save(const char *path,const struct cam_config *c) {
     char tmp[512],dir[512]; int fd=-1,d=-1,rc=-1; FILE *f=NULL;
-    if(strlen(path)>480||!valid(c)) return -1;
+    if(strlen(path)>480||config_validate(c)) return -1;
     snprintf(tmp,sizeof tmp,"%s.tmp.XXXXXX",path);
     if((fd=mkstemp(tmp))<0)return -1;
     if(!(f=fdopen(fd,"w"))){close(fd);unlink(tmp);return -1;}
@@ -96,6 +112,7 @@ int config_save(const char *path,const struct cam_config *c) {
     OUT(drc);OUT(denoise);OUT(sharpen);OUT(dehaze);OUT(brightness);OUT(contrast);OUT(saturation);
     OUT(low_delay);OUT(profile);OUT(jpeg_quality);OUT(capture_pts_assumed);
     OUT(wdr);OUT(gamma);OUT(shading);OUT(defect_pixel);OUT(ldci);
+    fprintf(f,"frame_sync=%s\nexternal_edge=%s\n",c->frame_sync,c->external_edge);OUT(frame_phase_us);OUT(frame_tolerance_us);OUT(frame_sync_gate);
 #undef OUT
     if(fflush(f)||fsync(fd))goto end;
     if(fclose(f)){f=NULL;goto end;} f=NULL;

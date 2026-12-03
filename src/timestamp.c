@@ -36,6 +36,14 @@ int frame_json(char *b,size_t n,const struct frame_meta *m,const char *d,const c
         "\"capture_timestamp_ns\":%"PRIu64",\"monotonic_timestamp_ns\":%"PRIu64",\"encode_timestamp_ns\":%"PRIu64","
         "\"send_timestamp_ns\":%"PRIu64",\"rtp_timestamp\":%u,\"clock_offset_ns\":%"PRId64","
         "\"clock_uncertainty_ns\":%"PRIu64",\"timestamp_source\":\"%s\",\"time_scale\":\"%s\","
-        "\"sync_state\":\"%s\",\"timestamp_valid\":%s,\"pts_discontinuity\":%s,\"capture_assumed\":%s,\"exposure_time_us\":%u}",d,boot,m->seq,m->raw_pts,
-        m->capture_ns,m->monotonic_ns,m->encode_ns,m->send_ns,m->rtp_ts,m->offset,m->uncertainty,m->capture_assumed?"VI_PTS_ASSUMED_CAPTURE":"MPP_VENC_UNVERIFIED",m->valid?"UTC":"UNKNOWN",sync_name(m->sync),m->valid?"true":"false",m->discontinuity?"true":"false",m->capture_assumed?"true":"false",m->exposure_us);
+        "\"sync_state\":\"%s\",\"timestamp_valid\":%s,\"pts_discontinuity\":%s,\"capture_assumed\":%s,\"exposure_time_us\":%u,"
+        "\"utc_frame_id\":%"PRIu64",\"target_capture_timestamp_ns\":%"PRIu64",\"capture_phase_error_ns\":%"PRId64","
+        "\"frame_sync_state\":\"%s\",\"frame_sync_valid\":%s,\"sync_reference\":\"%s\","
+        "\"reference_frame_id\":%"PRIu64",\"reference_epoch\":%"PRIu64",\"reference_age_ns\":%"PRIu64","
+        "\"target_capture_monotonic_ns\":%"PRIu64","
+        "\"clock_uncertainty_estimated\":true,\"clock_error_bound_valid\":false}",d,boot,m->seq,m->raw_pts,
+        m->capture_ns,m->monotonic_ns,m->encode_ns,m->send_ns,m->rtp_ts,m->offset,m->uncertainty,m->capture_assumed?"VI_PTS_ASSUMED_CAPTURE":"MPP_VENC_UNVERIFIED",m->valid?"UTC":"UNKNOWN",sync_name(m->sync),m->valid?"true":"false",m->discontinuity?"true":"false",m->capture_assumed?"true":"false",m->exposure_us,
+        m->utc_frame_id,m->target_capture_ns,m->capture_phase_error_ns,frame_phase_name(m->frame_phase),m->frame_sync_valid?"true":"false",
+        m->reference_source==REFERENCE_PTP_UTC?"PTP_UTC":m->reference_source==REFERENCE_GPIO_MONOTONIC?"GPIO_MONOTONIC":"NONE",
+        m->reference_frame_id,m->reference_epoch,m->reference_age_ns,m->target_capture_mono_ns);
 }

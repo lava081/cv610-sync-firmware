@@ -1,0 +1,11 @@
+# PREEMPT_RT changes the kernel/module locking ABI; use matching RT-built modules.
+CONFIG_EXPERT=y
+# CONFIG_PREEMPT_NONE is not set
+# CONFIG_PREEMPT_VOLUNTARY is not set
+# CONFIG_PREEMPT is not set
+CONFIG_PREEMPT_RT=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_HZ_1000=y
+CONFIG_NO_HZ_IDLE=y
+# CONFIG_HZ_PERIODIC is not set
+# CONFIG_DEBUG_PREEMPT is not set

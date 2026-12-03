@@ -19,7 +19,7 @@
 
 #define MAX_CLIENTS 4
 struct client {
-    int fd,udp[2],playing,setup,tcp,channel;
+    int fd,udp[2],playing,setup,tcp,channel,waiting_random_access;
     struct sockaddr_in peer,dst[2];
     char request[8192],session[24];size_t used;
     uint16_t seq;uint32_t ssrc,packets,octets;
@@ -28,6 +28,18 @@ struct client {
 };
 struct rtsp_server {int fd,h265,need_idr;struct client c[MAX_CLIENTS];uint64_t drops;struct transport_stats stats;};
 static uint32_t random32(void){uint32_t n;if(getrandom(&n,sizeof n,0)!=(ssize_t)sizeof n)n=(uint32_t)(cam_now(CLOCK_MONOTONIC)^getpid());return n;}
+static int random_access_au(const uint8_t *data,size_t size,int h265){
+    for(size_t i=0;i+3<size;i++){
+        if(data[i]||data[i+1])continue;
+        size_t at=data[i+2]==1?i+3:(data[i+2]==0&&data[i+3]==1?i+4:0);
+        if(!at||at>=size||(data[at]&0x80))continue;
+        if(h265){
+            if(at+1>=size||!(data[at+1]&7))continue;
+            unsigned type=(data[at]>>1)&63;
+            if(type>=16&&type<=21)return 1; /* BLA, IDR or CRA. */
+        }else if((data[at]&31)==5)return 1;
+    }return 0;
+}
 static void be32(uint8_t *p,uint32_t n){p[0]=n>>24;p[1]=n>>16;p[2]=n>>8;p[3]=n;}
 static void close_client(struct client *c){if(c->fd>=0)close(c->fd);for(int i=0;i<2;i++)if(c->udp[i]>=0)close(c->udp[i]);memset(c,0,sizeof *c);c->fd=c->udp[0]=c->udp[1]=-1;}
 static int send_all(int fd,const void *d,size_t n){ssize_t k=send(fd,d,n,MSG_DONTWAIT|MSG_NOSIGNAL);return k==(ssize_t)n?0:-1;}
@@ -100,7 +112,7 @@ static int request(struct rtsp_server *s,struct client *c,const char *req){
     char *semi=strchr(value,';');if(semi)*semi=0;
     if(strcmp(value,c->session))return reply(c,454,"Session Not Found",cseq,NULL,NULL);
     snprintf(extra,sizeof extra,"Session: %s\r\n",c->session);
-    if(!strcmp(method,"PLAY")){c->playing=1;s->need_idr=1;return reply(c,200,"OK",cseq,extra,NULL);}
+    if(!strcmp(method,"PLAY")){c->playing=1;c->waiting_random_access=1;s->need_idr=1;return reply(c,200,"OK",cseq,extra,NULL);}
     if(!strcmp(method,"PAUSE")){c->playing=0;return reply(c,200,"OK",cseq,extra,NULL);}
     if(!strcmp(method,"GET_PARAMETER"))return reply(c,200,"OK",cseq,extra,NULL);
     if(!strcmp(method,"TEARDOWN")){reply(c,200,"OK",cseq,extra,NULL);return -1;}
@@ -149,8 +161,17 @@ void rtsp_step(struct rtsp_server *s,uint64_t now){
     }
 }
 void rtsp_frame(struct rtsp_server *s,const uint8_t *d,size_t n,uint32_t ts,uint64_t real){
+    int random_access=-1;
     for(int i=0;i<MAX_CLIENTS;i++){
         struct client *c=&s->c[i];if(c->fd<0||!c->playing)continue;
+        if(c->waiting_random_access){
+            if(random_access<0)random_access=random_access_au(d,n,s->h265);
+            /* An IDR request is asynchronous: predicted frames may still
+             * arrive first. Gate this client only, including sender reports.
+             */
+            if(!random_access)continue;
+            c->waiting_random_access=0;
+        }
         if(rtp_packetize(d,n,s->h265,ts,&c->seq,c->ssrc,emit,c)<0){s->drops++;close_client(c);continue;}
         c->last_ts=ts;c->last_real=real;
         if(real/1000000000ULL!=c->last_sr){

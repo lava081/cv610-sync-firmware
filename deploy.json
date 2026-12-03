@@ -8,5 +8,13 @@
     "ip": "192.168.50.21",
     "netmask": "255.255.255.0",
     "gateway": "0.0.0.0"
+  },
+  "capture": {
+    "mode": "synchronized",
+    "phase_us": 0,
+    "tolerance_us": 50,
+    "gate_unsynced": true,
+    "exposure_us": 10000,
+    "trigger_edge": "rising"
   }
 }
