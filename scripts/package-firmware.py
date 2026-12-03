@@ -363,7 +363,7 @@ def main():
         manifest['kernel_variants']['preempt_rt'] = json.loads(rt_info.read_text())
         manifest['kernel_variants']['preempt_rt'].update(default=False, size=rt.stat().st_size, sha256=sha(rt))
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    files = sorted(p for p in out.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
+    files = sorted(p for p in out.rglob('*') if p.is_file() and p != out / 'SHA256SUMS')
     (out / 'SHA256SUMS').write_text(''.join(sha(p)+'  '+str(p.relative_to(out))+'\n' for p in files))
     print(out)
     for p in sorted(out.iterdir()):

@@ -91,7 +91,13 @@ with tarfile.open(OUT / 'rootfs.tar.gz') as archive:
         assert not any(name.startswith('komod-rt/') for name in names)
     deploy = json.load(archive.extractfile('./etc/camera/deploy.json'))
     assert deploy['network']['ip'] == json.loads((ROOT / 'deploy.json').read_text())['network']['ip']
-for row in (OUT / 'SHA256SUMS').read_text().splitlines():
+checksum_rows = (OUT / 'SHA256SUMS').read_text().splitlines()
+checksum_paths = [row.split('  ', 1)[1] for row in checksum_rows]
+expected_paths = {str(path.relative_to(OUT)) for path in OUT.rglob('*')
+                  if path.is_file() and path != OUT / 'SHA256SUMS'}
+assert len(checksum_paths) == len(set(checksum_paths)), 'duplicate checksum paths'
+assert set(checksum_paths) == expected_paths, 'checksum list must cover every other regular file'
+for row in checksum_rows:
     expected, name = row.split('  ', 1)
     assert hashlib.sha256((OUT / name).read_bytes()).hexdigest() == expected, name
 subprocess.run(['dumpimage', '-l', str(OUT / 'kernel-reference.uImage')], check=True, stdout=subprocess.DEVNULL)
