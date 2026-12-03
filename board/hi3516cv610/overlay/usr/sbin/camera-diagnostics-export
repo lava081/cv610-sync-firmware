@@ -3,8 +3,12 @@
 # Stream bounded evidence; never stage the archive in target RAM or flash.
 # Concurrent appends may leave an incomplete final CRC record in the archive.
 set -eu
+set -o pipefail
 set -- data/diagnostics
 for file in flight-recorder.bin diagnostics.status; do
     [ ! -f "/run/camera/$file" ] || set -- "$@" "run/camera/$file"
 done
-exec tar -C / -czf - "$@"
+[ ! -f /etc/camera/install-receipt.json ] || set -- "$@" etc/camera/install-receipt.json
+# Target BusyBox tar has no integrated gzip (-z). Propagate failures from
+# either stage, including unreadable evidence and a disconnected receiver.
+tar -C / -cf - "$@" | gzip -c
