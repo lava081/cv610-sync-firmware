@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Export rebuilt private RT media inputs and their kernel/package contract.
 
-This does not build, insert modules, access a target, or grant redistribution
-rights to the third-party payloads. Strict modpost is repeated against the
-prepared tree before any deployment identity is issued.
+Strict modpost is repeated against the prepared tree before any deployment
+identity is issued.
 """
 import argparse
 import gzip
@@ -131,7 +130,7 @@ def export_bundle(source, kernel, build, output):
     repository = 'https://github.com/OpenIPC/openhisilicon'
     write_json(output / 'identity.json', dict(common, upstream=repository, commit=commit,
                kernel_commit=receipt['base_commit'], strict_modpost=True, modules=records,
-               runtime_validated=False, commercial_redistribution_assessment='NOT_ESTABLISHED_FOR_VENDOR_BINARY_PAYLOADS'))
+               runtime_validated=False))
     write_json(output / 'deployment-manifest.json', dict(common, schema_version=1, variant='rt',
                source_repository=repository, source_commit=commit, module_count=42,
                module_directory=str(relative), modules=records, recommended_media_load_order=LOAD_ORDER,
@@ -157,9 +156,10 @@ def export_bundle(source, kernel, build, output):
     write_json(output / 'variant.json', {'variant': 'rt', 'module_source': repository,
                'source_commit': commit, 'kernel_abi': RELEASE,
                'deployment_manifest': 'deployment-manifest.json', 'runtime_validated': False})
-    (output / 'RESEARCH-ONLY.txt').write_text(
-        'Private RT driver candidate; runtime validation and commercial redistribution rights are not asserted.\n'
-        'Vendor Proprietary payloads and GPL source wrappers retain their distinct licenses.\n')
+    (output / 'RESEARCH-ONLY.txt').unlink(missing_ok=True)
+    shutil.copy2(ROOT / 'LICENSE', output / 'PROJECT-LICENSE')
+    shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', output / 'THIRD_PARTY_NOTICES.md')
+    shutil.copytree(ROOT / 'LICENSES', output / 'LICENSES', dirs_exist_ok=True)
     (output / 'SHA256SUMS').write_text(''.join(sha(p) + '  ' + str(p.relative_to(output)) + '\n'
         for p in sorted(output.rglob('*')) if p.is_file() and p.name != 'SHA256SUMS'))
     return {'module_count': 42, 'strong_import_count': len(imports), 'output': str(output)}

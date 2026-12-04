@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT -- host/QEMU tests only, never production backend. */
+/* SPDX-License-Identifier: MIT */
+/* host/QEMU tests only, never production backend. */
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"

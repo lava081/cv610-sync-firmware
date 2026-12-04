@@ -37,6 +37,12 @@ def sha(path):
     return h.hexdigest()
 
 
+def copy_project_licenses(destination):
+    copy(ROOT / 'LICENSE', destination / 'PROJECT-LICENSE')
+    copy(ROOT / 'THIRD_PARTY_NOTICES.md', destination / 'THIRD_PARTY_NOTICES.md')
+    shutil.copytree(ROOT / 'LICENSES', destination / 'LICENSES', dirs_exist_ok=True)
+
+
 def target_compatibility(path, kernel_identity, static_dt_sha256):
     record = json.loads(path.read_text())
     if record.get('selected_kernel', {}).get('sha256') != kernel_identity['sha256']:
@@ -359,12 +365,13 @@ def main():
     if not guide.is_file():
         guide = ROOT / 'docs/deployment.md'
     copy(guide, app / 'BRINGUP.md', 0o644)
+    copy_project_licenses(app)
     archive(app, out / 'camera-app.tar.gz')
-    for name in ['bringup.md', 'commercial-licensing.md', 'requirements.md', 'hardware-audit.md']:
+    for name in ['bringup.md', 'requirements.md', 'hardware-audit.md']:
         if (ROOT / 'md' / name).is_file():
             copy(ROOT / 'md' / name, out / name)
     copy(ROOT / 'docs/interfaces.md', out / 'interfaces.md')
-    copy(ROOT / 'LICENSE', out / 'PROJECT-LICENSE')
+    copy_project_licenses(out)
     if kernel.is_file():
         if kernel.stat().st_size > 4 * 1024 * 1024:
             raise SystemExit('reference kernel exceeds the 4 MiB reference-board kernel budget')
@@ -488,7 +495,6 @@ def main():
             'sha256': sha(out / 'target-kernel-identity.json'), 'identity': target_kernel_record,
             'semantic_record': 'dt-semantic-audit.json', 'semantic_sha256': sha(out / 'dt-semantic-audit.json')}
     manifest['rt_media'] = rt_identity
-    manifest['distribution'] = 'PRIVATE_RT_CANDIDATE_VENDOR_PAYLOAD_RIGHTS_NOT_ESTABLISHED'
     manifest['kernel_variants'] = {'rt': {
         'image': 'kernel-reference.uImage', 'default': True, 'preempt_model': 'PREEMPT_RT',
         'kernel_release': kernel_identity['kernel_release'], 'module_vermagic': kernel_identity['module_vermagic'],

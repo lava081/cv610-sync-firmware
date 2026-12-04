@@ -151,6 +151,4 @@ def validate_rt_bundle(bundle, kernel_dir, kernel_identity, metadata_reader=meta
             'kernel_exports_sha256': exports_hash, 'module_exports_sha256': module_exports_hash,
             'strong_import_count': len(imports), 'strict_export_closure': True,
             'module_directory': str(module_directory), 'modules': records,
-            'hardware_validation': 'NOT_ASSERTED',
-            'commercial_redistribution_assessment': 'NOT_ESTABLISHED_FOR_VENDOR_BINARY_PAYLOADS',
-            'distribution': 'PRIVATE_CANDIDATE'}
+            'hardware_validation': 'NOT_ASSERTED'}

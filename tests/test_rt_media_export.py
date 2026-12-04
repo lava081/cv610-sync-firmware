@@ -29,6 +29,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='cam-rt-export-contract-') as directory:
         bundle = Path(directory)
         result = exporter.export_bundle(args.source, args.kernel, args.kernel_build_dir, bundle)
+        assert (bundle / 'PROJECT-LICENSE').read_bytes() == (ROOT / 'LICENSE').read_bytes()
+        assert (bundle / 'THIRD_PARTY_NOTICES.md').read_bytes() == (ROOT / 'THIRD_PARTY_NOTICES.md').read_bytes()
+        for path in (ROOT / 'LICENSES').iterdir():
+            assert (bundle / 'LICENSES' / path.name).read_bytes() == path.read_bytes()
         deployment = json.loads((bundle / 'deployment-manifest.json').read_text())
         identity = {'kernel_release': deployment['kernel_release'],
                     'module_vermagic': deployment['modules'][0]['vermagic']}

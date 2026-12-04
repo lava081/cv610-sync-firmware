@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Project adapter to the external CV610 SDK. Vendor sources and binaries are
- * fetched separately; they are not covered by the project MIT license.
+ * Project adapter to the separately fetched CV610 SDK.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"

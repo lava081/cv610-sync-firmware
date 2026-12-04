@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT -- deterministic transport test harness. */
+/* SPDX-License-Identifier: MIT */
+/* deterministic transport test harness. */
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"
 #include "rtsp_control.h"

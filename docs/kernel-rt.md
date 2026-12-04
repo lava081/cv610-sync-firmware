@@ -44,6 +44,6 @@ python3 scripts/package-firmware.py \
   --geometry-from /absolute/private-backup/mtd-ubi-probe.json --ubi-device ubi0
 ```
 
-几何必须来自目标设备，不能仅按 Flash 商品型号推断 OOB/ECC。有效配置、全部补丁、固定基线源码及构建入口应随对应制品保留；认证账户和设备派生输入单独私有保存。内核与 RT 补丁按其 GPL-2.0 条款提供。构建工具不执行设备刷写；维护、容量及恢复约束见[板级内核说明](kernel-board.md)和[部署说明](deployment.md)。
+几何必须来自目标设备，不能仅按 Flash 商品型号推断 OOB/ECC。有效配置、全部补丁、固定基线源码及构建入口应随对应制品保留；认证账户和设备派生输入单独私有保存。构建工具不执行设备刷写；维护、容量及恢复约束见[板级内核说明](kernel-board.md)和[部署说明](deployment.md)。
 
 PREEMPT_RT 能降低部分调度尾延迟，但不会增加 MAC/PHY 硬件时间戳，也不能消除 Sensor 扫描时间、帧周期量化或 PTP 链路不对称。调度延迟、视频连续性和多机采集时差需要分别测量。[Linux 实时语义](https://docs.kernel.org/core-api/real-time/differences.html)、[锁类型说明](https://docs.kernel.org/locking/locktypes.html)

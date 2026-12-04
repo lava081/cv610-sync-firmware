@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT -- scheduling probe for the supplied musl ABI. */
+/* SPDX-License-Identifier: MIT */
+/* scheduling probe for the supplied musl ABI. */
 #define _POSIX_C_SOURCE 200809L
 #include "camera.h"
 #include <errno.h>

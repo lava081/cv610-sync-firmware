@@ -47,4 +47,4 @@ sh board-run.sh
 
 ## 许可证
 
-本工程原创代码采用 [MIT](LICENSE)。外部 SDK、模块、工具链与系统组件保留各自许可证；本工程许可证不授予第三方二进制的再分发权。依赖说明见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。`legal-info` 用于收集系统组件的许可证、源码、补丁与构建配置。
+本项目采用混合许可证，文件归属见 [许可证索引](LICENSES/README.md)，第三方组件见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。
