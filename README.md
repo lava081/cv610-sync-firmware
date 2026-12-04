@@ -1,49 +1,65 @@
-# CV610 Camera
+# CV610 多摄像头同步采集
 
-Hi3516CV610 单摄像头应用与 Rootfs 工程，当前唯一固件目标为 Linux 5.10.221-rt113 PREEMPT_RT 及其配套重编媒体驱动。应用使用 MPP 完成 Sensor、ISP、VPSS、H.264/H.265 编码，通过 RTSP/RTP/RTCP 输出视频，并提供配置、逐帧元数据和本机诊断接口。
+本项目面向易百纳生产的 Hi3516CV610 摄像头模组，为多摄像头画面拼接提供相机端同步采集前端。板级适配以 G610Q-IPC-38E、SC4336P Sensor 为基础，使用 Linux 5.10.221-rt113 PREEMPT_RT 与配套媒体驱动，完成采集、编码、同步状态管理和视频传输。
+
+主机侧通过 RTSP 视频与逐帧时间元数据接入自己的标定、帧配对和拼接流程。仓库提供相机端固件与控制、部署工具，主机拼接应用由使用方实现。
+
+## 多机采集方式
+
+| 模式 | 参考与行为 |
+| --- | --- |
+| `synchronized`，默认 | 软件 PTP 统一时钟，在共同 UTC 帧网格上调整 Sensor 帧周期、追踪采集相位。各机使用相同 GM、domain、帧率、相位和曝光时长。 |
+| `external` | J10 PIN4（GPIO1_4）接收同源的 0V/3.3V 周期边沿，PIN5 共地。相机连续采集，软件依据边沿时间戳调整帧周期追锁。 |
+| `free_running` | 连续自由采集，用于预览和独立运行。 |
+
+默认启用严格同步门控。UTC 模式须同时满足 PTP 授时和帧相位条件，GPIO 模式须满足外参考和帧相位条件，合格帧才进入视频传输。失锁时暂停输出，重新收敛后从关键帧恢复。Linux 主机授时配置见 [PTP 主机说明](docs/ptp-grandmaster.md)。
+
+GPIO 边沿作为帧相位参考，不直接控制 Sensor 曝光。外部信号源应在相机报告 `external_reference_ready=true` 后才驱动输入，接线与上电时序见 [GPIO 外参考接口](docs/external-trigger.md)。
+
+SC4336P 为滚动快门，帧相位对齐后仍存在逐行曝光与读出时间。VI PTS 到物理曝光参考点的关系需要标定，软件锁定状态、控制容差与多机曝光时差应分别评估。时间定义和测量方法见 [多机采集时间](docs/frame-timing.md)。
+
+默认输出 **1280×720、30 fps**，H.264/H.265 可选。曝光固定为五档可选时长，默认第 3 档 10 ms，自动增益常开，以保留共同曝光时长并适应亮度变化。参数与生效方式见 [运行时控制](docs/runtime-control.md)。
+
+## 主机接入
+
+本节中的 `192.168.50.21` 是示例地址，也是部署模板的默认值。部署 IP 可通过烧录工具的 `--address` 或 [deploy.json](deploy.json) 的 `network.ip` 配置，使用以下地址和命令时应替换为该相机的实际部署 IP。
+
+视频地址为 `rtsp://192.168.50.21/live`，支持 RTP/UDP 和 RTSP TCP interleaved。视频轨道与逐帧 JSON 元数据分别获取，主机可通过 `rtp_timestamp` 关联视频帧，依据 `utc_frame_id`、`target_capture_timestamp_ns` 和同步有效性进行 UTC 模式下的多机帧配对。GPIO 模式的参考编号由各机独立计数，配对协议需由主机定义。字段语义见 [应用接口](docs/interfaces.md)。
+
+状态、帧元数据和运行控制使用 RTSP `GET_PARAMETER` / `SET_PARAMETER` 扩展，主机工具仅需 Python 3 标准库：
+
+```sh
+python3 scripts/camera-control.py rtsp://192.168.50.21/live get status health
+python3 scripts/camera-control.py rtsp://192.168.50.21/live get frames --after-seq 0 --limit 16
+```
+
+配置写入和重启动作使用独立设备令牌，调用方式见 [运行时控制](docs/runtime-control.md)。Telnet 用于烧录和调试。
 
 ## 构建
 
-主机需要 Linux、GCC、Make、Python 3.12+、Git、交叉工具链、mtd-utils、QEMU ARM user mode。测试还需要 FFmpeg。原厂 Rootfs 和工具链属于外部输入，不纳入仓库。
+本机模拟目标可从源码构建，需要 Linux、GCC 和 Make：
 
 ```sh
-python3 scripts/fetch-deps.py
-make all
-make test
-bash scripts/build-system.sh
-bash scripts/build-system.sh legal-info
-python3 scripts/fetch-deps.py --kernel
-make kernel
-make firmware
+make host
 ```
 
-默认工具链路径为 `gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc`，可用 `TOOLCHAIN`、`CAM_TOOLCHAIN` 修改。MPP 示例依赖固定在 [dependencies.lock.json](configs/dependencies.lock.json) 中；可用 `SDK` 指定与设备驱动匹配的 SDK。更换 SDK 后需清理 `build/sdk/` 并重新构建应用。
+该目标使用帧文件模拟采集，便于开发协议、配置与时间控制逻辑。实机应用使用 MPP 后端，需要匹配的 ARM musl 交叉工具链与 SDK。公开 SDK 包含预编译库，RT 媒体套件也使用上游提供的预编译核心对象，完整固件构建还需要板级原厂 FIT、认证维护账号和设备配置输入。
 
-固件打包支持仅迁移目标设备配置：`--factory-config-dir` 指定按原路径收集的 `etc/ws73/`、`etc/wireless/` 配置和校准数据，`--accounts-dir` 指定独立的私有标准账号目录，`--factory-config-record` 可记录配置采集校验依据。这一路径不读取原固件，清单明确记录没有原固件备份；标准账号必须与实际内嵌救援 initramfs 完全一致。其他 Sensor/ISP 数据可用 `--factory-runtime-path` 显式指定。`--factory-root` 兼容已有的私有完整根文件系统输入；两种输入互斥。
+完整 RT 构建按以下文档准备输入并执行：
 
-配置迁移保存在非执行目录 `/data/factory/<清单SHA256>/`，无线配置和校准保留原路径，原厂服务不参与启动。运行模块仅使用与实际 RT 内核匹配的重编套件。`--output-dir` 可为每台设备选择独立的、尚不存在的 `build/` 或 `artifacts/` 子目录；默认输出 `artifacts/cam-0.1.0-dev6-rt/`。打包硬限制为 128 MiB 主数据区，依据实际 MTD/UBI 几何生成镜像，不含 OOB。Winbond、Dosilicon 及其他满足目标几何和容量的 NAND 无需型号白名单；几何变化时按探测结果重新制镜像，无需重编应用。
+- [RT 内核与配套驱动](docs/kernel-rt.md)：认证 initramfs、固定 BSP 与 RT 补丁、原厂设备树、媒体模块重编及最终封装。`make kernel` 是内核脚本入口。
+- [RT 媒体驱动](docs/rt-media.md)：上游来源、构建目录与内核匹配要求。
+- [部署与制镜像](docs/deployment.md)：Buildroot Rootfs、配置迁移、目标 MTD/UBI 几何及容量检查。
 
-`make kernel` 构建固定 CV610 BSP 加 PREEMPT_RT 的 Linux 5.10.221-rt113、DTB 和 FIT；`make kernel-rt` 为同一 RT 构建入口。内核启用内嵌配置查询，并为 hleth 驱动补齐软件发送时间戳。媒体模块必须针对该内核及其实际导出符号重编，不能搭配原厂内核模块。构建和模块要求见 [RT 内核说明](docs/kernel-rt.md) 与 [媒体模块源码重编路线](docs/rt-media.md)。
+依赖版本固定在 [dependencies.lock.json](configs/dependencies.lock.json)。编译输出、下载依赖和设备输入分别保存在被 Git 忽略的 `build/`、`artifacts/`、`third_party/` 等目录。
 
-打包不会修改原厂 U-Boot 环境。PTP 使用软件时间戳；缺少发送时间戳的原厂内核需要更新，不能仅替换应用实现软件 PTP。原厂固件不作为本工程的另一发布目标。
+## 烧录与配置
 
-## 运行时部署配置
+使用 [一键烧录工具](scripts/flash-camera.py) 和 [Agent 烧录技能](skills/flash-camera/SKILL.md) 完成设备识别、配置采集、按实际 MTD/UBI 信息制镜像、Telnet 写入及回读校验。流程保留原厂配置，使用独立标准维护账号，不备份原固件。Flash 主数据预算为 128 MiB。
 
-直接编辑 [deploy.json](deploy.json)。`network.ip` 默认 `192.168.50.21`。修改 JSON 后执行配置应用命令即可，不需要重新编译或重新打包固件。
+[deploy.json](deploy.json) 定义部署地址与采集方式，默认部署地址为 `192.168.50.21`，固定维护地址为 `192.168.1.168`。修改配置无需重新编译，采集模式、边沿和曝光等参数在下次服务启动时生效。已部署设备通过 RTSP 控制接口修改配置与重启服务，详见 [运行时控制](docs/runtime-control.md)。
 
-```sh
-# 在应用部署目录执行，增加网络别名，保留原有主地址和原厂配置文件
-sh configure-runtime.sh
-
-# 应用读取更新后的配置
-sh board-run.sh
-```
-
-部署工具通过 Telnet 单独传输当前 JSON；`target.factory_ip` 用于连接原厂设备，`network.ip` 用于应用部署后的访问地址。完整用法见 [部署接口](docs/deployment.md) 和 [应用接口](docs/interfaces.md)。
-
-`capture.mode` 默认 `synchronized`，在共同 UTC 帧网格上控制 Sensor 周期；选择 `external` 时，使用板上 J10 PIN4（GPIO1_4）的周期脉冲作为相位参考，Sensor 持续采集并由软件调整帧周期追锁。参考输入采用 0V/3.3V CMOS 电平，与 J10 PIN5 共地；`capture.trigger_edge` 可选上升沿或下降沿。模式、边沿和固定曝光参数在下次启动服务时生效，无需编译或重新打包。接线与输入资源要求见 [GPIO 外参考接口](docs/external-trigger.md)，时间定义与精度边界见 [多机采集时间](docs/frame-timing.md)。
-
-诊断默认启用：独立记录进程按 boot ID 保留有界复位证据，配置和导出见 [复位诊断](docs/diagnostics.md)。
+持久诊断记录、复位信息与导出方式见 [复位诊断](docs/diagnostics.md)。
 
 ## 许可证
 
