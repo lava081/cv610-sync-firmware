@@ -9,6 +9,9 @@
 struct service_control {
     struct cam_config *active;const char *config_path,*deploy_path,*boot;
     struct media *media;struct frame_meta *frame;char status[2048];
+    struct frame_servo *servo;
+    unsigned exposure_budget_us;
+    int exposure_fault;
     int pending_action,last_action,last_result;char token[257];
     struct frame_meta *frames;uint64_t *frame_count;unsigned frame_capacity;
 };
@@ -45,10 +48,40 @@ static int control_resolved(struct service_control *s,struct cam_config *c){
     char error[256];return config_load(s->config_path,c,error,sizeof error)||(s->deploy_path&&config_apply_deploy(s->deploy_path,c));
 }
 static char *control_trim(char *p){while(isspace((unsigned char)*p))p++;char *end=p+strlen(p);while(end>p&&isspace((unsigned char)end[-1]))*--end=0;return p;}
+static int control_live_exposure(struct service_control *s, const char *value, char *out, size_t cap)
+{
+    struct cam_config next = *s->active;
+    if (s->exposure_fault)
+        return 503;
+    if (next.ae_auto || config_set(&next, "exposure_level", value) || !next.exposure_level ||
+        config_validate(&next))
+        return 451;
+    if (next.exposure_level != s->active->exposure_level) {
+        /* The encoder can still deliver frames from either side of this ISP
+         * update. The timestamp has no frame-specific shutter readback. */
+        if (s->active->exposure_us > s->exposure_budget_us)
+            s->exposure_budget_us = s->active->exposure_us;
+        if (next.exposure_us > s->exposure_budget_us)
+            s->exposure_budget_us = next.exposure_us;
+        int result = media_set_fixed_exposure(s->media, &next);
+        if (result) {
+            s->exposure_fault = result == -ENOTRECOVERABLE;
+            snprintf(out, cap, "{\"error\":\"E_ISP_EXPOSURE\"}");
+            return 503;
+        }
+        *s->active = next;
+        /* Presets fit every supported capture rate through 30 Hz. They can
+         * only expand the ceiling relative to a longer custom exposure. */
+        frame_servo_set_exposure(s->servo, next.exposure_us);
+    }
+    snprintf(out, cap, "{\"applied\":true,\"live_exposure_level\":%u,\"exposure_us\":%u,\"restart_required\":false}",
+        next.exposure_level, next.exposure_us);
+    return 200;
+}
 static int service_parameters(void *opaque,const char *method,const char *body,size_t length,char *out,size_t cap){
     struct service_control *s=opaque;char input[1025];if(length>1024||memchr(body,0,length))return 400;memcpy(input,body,length);input[length]=0;
     int set=!strcmp(method,"SET_PARAMETER");if(set&&s->pending_action)return 455;struct cam_config candidate;
-    if(control_resolved(s,&candidate)){snprintf(out,cap,"{\"error\":\"E_CONFIG\"}");return 500;}
+    int have_candidate=0;
     char *save=NULL,*seen[32];unsigned count=0,exposure_fields=0;int authority=-1;size_t used=0;int first=1;
     if(!set&&control_append(out,cap,&used,"{"))return 500;
     for(char *line=strtok_r(input,"\r\n",&save);line;line=strtok_r(NULL,"\r\n",&save)){
@@ -63,19 +96,31 @@ static int service_parameters(void *opaque,const char *method,const char *body,s
         if(set){value=strchr(key,':');if(!value)return 400;*value++=0;key=control_trim(key);value=control_trim(value);}
         for(unsigned i=0;i<count;i++)if(!strcmp(seen[i],key))return 400;seen[count++]=key;
         if(set){
+            if(!strcmp(key,"live_exposure_level")){
+                if(count!=1||strtok_r(NULL,"\r\n",&save))return 451;
+                return control_live_exposure(s,value,out,cap);
+            }
             if(!strcmp(key,"action")){
                 if(count!=1||strtok_r(NULL,"\r\n",&save)||s->pending_action)return 455;
                 int action=!strcmp(value,"restart")?1:!strcmp(value,"reload")?2:!strcmp(value,"idr")?3:!strcmp(value,"snapshot")?4:!strcmp(value,"raw")?5:0;
                 if(!action)return 451;s->pending_action=action;snprintf(out,cap,"{\"accepted\":true,\"action\":\"%s\"}",value);return 200;
             }
             if(!strcmp(key,"gain_auto")||!strcmp(key,"gain_q10")){snprintf(out,cap,"{\"error\":\"read-only parameter; automatic gain is always enabled\"}");return 451;}
+            if(!have_candidate){if(control_resolved(s,&candidate)){snprintf(out,cap,"{\"error\":\"E_CONFIG\"}");return 500;}have_candidate=1;}
             int a=s->deploy_path?control_authority(key):0;if(authority>=0&&a!=authority){snprintf(out,cap,"{\"error\":\"mixed configuration authorities; split request\"}");return 451;}authority=a;
             if(!strcmp(key,"exposure_level"))exposure_fields|=1;if(!strcmp(key,"exposure_us"))exposure_fields|=2;
             if(exposure_fields==3||config_set(&candidate,key,value))return 451;
         }else{
             char item[4096];
-            if(!strcmp(key,"config")){if(control_config_json(item,sizeof item,&candidate))return 500;}
+            if(!strcmp(key,"config")){
+                if(!have_candidate){if(control_resolved(s,&candidate))return 500;have_candidate=1;}
+                if(control_config_json(item,sizeof item,&candidate))return 500;
+            }
             else if(!strcmp(key,"active_config")){if(control_config_json(item,sizeof item,s->active))return 500;}
+            else if(!strcmp(key,"live_exposure_level")){
+                if(s->exposure_fault)return 503;
+                snprintf(item,sizeof item,"{\"level\":%u,\"exposure_us\":%u}",s->active->exposure_level,s->active->exposure_us);
+            }
             else if(!strcmp(key,"status"))snprintf(item,sizeof item,"%s",*s->status?s->status:"{\"initializing\":true}");
             else if(!strcmp(key,"control_last_result"))snprintf(item,sizeof item,"{\"action_id\":%d,\"result\":%d,\"pending\":%s}",s->last_action,s->last_result,s->pending_action?"true":"false");
             else if(!strcmp(key,"frames")){
@@ -96,8 +141,11 @@ static int service_parameters(void *opaque,const char *method,const char *body,s
                 struct media_health h;media_health(s->media,&h);
                 uint64_t gain=(uint64_t)h.gain_q10*h.digital_gain_q10*h.isp_gain_q10/(1024ULL*1024);
                 snprintf(item,sizeof item,"{\"sensor_ok\":%s,\"isp_ok\":%s,\"exposure_us\":%u,\"analog_gain_q10\":%u,\"digital_gain_q10\":%u,\"isp_gain_q10\":%u,\"total_gain_q10\":%"PRIu64",\"average_luma\":%u,\"snapshot_state\":%d,\"raw_state\":%d,\"gain_at_minimum\":%s,\"gain_at_limit\":%s,\"captured\":%"PRIu64",\"capture_drops\":%"PRIu64",\"encode_drops_estimate\":%"PRIu64"}",h.sensor_ok?"true":"false",h.isp_ok?"true":"false",h.exposure_us,h.gain_q10,h.digital_gain_q10,h.isp_gain_q10,gain,h.average_luma,h.snapshot_state,h.raw_state,(h.isp_ok&&gain<=1024)?"true":"false",(h.isp_ok&&gain>=(uint64_t)s->active->gain_max_q10*s->active->digital_gain_max_q10*s->active->isp_gain_max_q10/(1024ULL*1024)*95/100)?"true":"false",h.captured,h.capture_drops,h.encode_drops);
-            }else if(!strcmp(key,"capabilities"))snprintf(item,sizeof item,"{\"protocol\":\"rtsp-text-parameters-v1\",\"set_keys\":\"%s\",\"read_only_keys\":[\"gain_auto\",\"gain_q10\"],\"automatic_gain_policy\":\"always_enabled\",\"queries\":[\"config\",\"active_config\",\"status\",\"health\",\"frame\",\"frames\",\"control_last_result\",\"capabilities\"],\"actions\":[\"restart\",\"reload\",\"idr\",\"snapshot\",\"raw\"],\"exposure_levels_us\":[1000,3000,10000,20000,30000],\"exposure_level_default\":3,\"exposure_level_custom\":0,\"gain_max_q10_range\":[1024,16384],\"digital_gain_max_q10_range\":[1024,2048],\"isp_gain_max_q10_range\":[1024,4096],\"configuration_restart_required\":true,\"network_requires_reboot\":true,\"active_config_scope\":\"service_loaded_configuration\",\"mixed_authorities\":false}",config_writable_keys());
-            else {char valuebuf[128];if(config_get(&candidate,key,valuebuf,sizeof valuebuf))return 451;snprintf(item,sizeof item,"\"%s\"",valuebuf);}
+            }else if(!strcmp(key,"capabilities"))snprintf(item,sizeof item,"{\"protocol\":\"rtsp-text-parameters-v1\",\"set_keys\":\"%s\",\"read_only_keys\":[\"gain_auto\",\"gain_q10\"],\"automatic_gain_policy\":\"always_enabled\",\"queries\":[\"config\",\"active_config\",\"status\",\"health\",\"frame\",\"frames\",\"control_last_result\",\"capabilities\",\"live_exposure_level\"],\"actions\":[\"restart\",\"reload\",\"idr\",\"snapshot\",\"raw\"],\"exposure_levels_us\":[1000,3000,10000,20000,30000],\"exposure_level_default\":3,\"exposure_level_custom\":0,\"live_exposure_level\":true,\"gain_max_q10_range\":[1024,16384],\"digital_gain_max_q10_range\":[1024,2048],\"isp_gain_max_q10_range\":[1024,4096],\"configuration_restart_required\":true,\"network_requires_reboot\":true,\"active_config_scope\":\"current_runtime_configuration\",\"mixed_authorities\":false}",config_writable_keys());
+            else {
+                if(!have_candidate){if(control_resolved(s,&candidate))return 500;have_candidate=1;}
+                char valuebuf[128];if(config_get(&candidate,key,valuebuf,sizeof valuebuf))return 451;snprintf(item,sizeof item,"\"%s\"",valuebuf);
+            }
             if(control_append(out,cap,&used,"%s\"%s\":%s",first?"":",",key,item))return 500;first=0;
         }
     }

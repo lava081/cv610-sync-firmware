@@ -16,6 +16,15 @@ python3 scripts/camera-control.py --token-file /private/camera22.token rtsp://19
 
 配置写入通过完整验证后原子保存，返回 `restart_required`；下次服务启动生效。`config` 返回持久配置，`active_config` 返回当前运行配置。曝光档位 1～5 对应 1、3、10、20、30 毫秒，默认档位 3；自动增益固定开启，保持固定曝光时长。`gain_auto` 是只读策略字段，`gain_q10` 仅保留旧配置值供兼容读取；两者均不接受运行时 SET。实际增益读取 `health` 的模拟、数字、ISP 和总增益字段。支持的字段和动作以 `get capabilities` 为准。一个请求不能同时写 `exposure_level` 和 `exposure_us`，也不能跨越 `deploy.json` 与 `camera.conf` 两种存储归属；收到拒绝时请求不保存。动作必须单独发送。
 
+固定曝光模式可用单独的 `live_exposure_level` 请求切换档位，服务和 RTSP 视频连接继续运行。该指令仅更新当前 ISP 曝光范围和帧周期控制预算。服务下次启动时读取持久配置。支持该命令的固件在 `capabilities.live_exposure_level` 中返回 `true`。
+
+```sh
+python3 scripts/camera-control.py --token-file /private/camera22.token rtsp://192.168.50.22/live set live_exposure_level=2
+python3 scripts/camera-control.py rtsp://192.168.50.22/live get live_exposure_level health
+```
+
+SET 成功响应包含 `applied: true`、档位 `live_exposure_level`、目标微秒 `exposure_us` 和 `restart_required: false`。GET 返回 `live_exposure_level` 对象，其中 `level` 与 `exposure_us` 描述当前目标。ISP 参数回读确认目标范围，`health.exposure_us` 提供实际积分时间的最新采样，受传感器行周期量化和收敛影响。重复写入当前档位为幂等操作。响应超时后先 GET 核对当前档位，再决定是否重试。ISP 更新失败时返回 503，已确认恢复的旧档位继续运行。如果 ISP 无法确认恢复，服务退出并由监督器按持久配置恢复。
+
 协议请求体为 `Content-Type: text/parameters`，最大 1024 字节；参数和值使用 ASCII（ASCII 是 UTF-8 子集）。GET 每行一个查询名，SET 每行 `key: value`，推荐 CRLF 行尾。响应体为 `application/json`，`Content-Length` 是字节数。GET 空体保留媒体 keepalive 行为。控制请求不需要先 SETUP 媒体会话，播放路径保持原有行为。
 
 SET 使用 `Authorization: Bearer <token>`。缺失或错误令牌返回 401，未知/非法参数通常返回 451，格式错误返回 400，忙碌动作返回 455。重复参数和未知字段整体拒绝。重启/reload 动作在成功响应全部交给 TCP socket 后才安排退出并由服务监督器重启；这保证响应发送顺序，不保证客户端已经收到它。断连前未能完整发送响应的动作取消。

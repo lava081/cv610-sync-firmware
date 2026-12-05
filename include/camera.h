@@ -59,6 +59,7 @@ struct frame_servo {
     double rate, max_rate, integral_ns;
 };
 void frame_servo_init(struct frame_servo *s, const struct cam_config *c);
+void frame_servo_set_exposure(struct frame_servo *s, unsigned exposure_us);
 void frame_servo_clock(struct frame_servo *s, const struct clock_model *clock);
 /* A nonzero return requests a real sensor rate change, not output pacing. */
 int frame_servo_observe(struct frame_servo *s, uint64_t utc_ns, int correlated,
@@ -95,6 +96,8 @@ void media_release(struct media *m);
 void media_close(struct media *m);
 const char *media_name(void);
 int media_apply(struct media *m,const struct cam_config *c);
+/* -ENOTRECOVERABLE means the previous ISP attributes could not be restored. */
+int media_set_fixed_exposure(struct media *m, const struct cam_config *c);
 int media_set_capture_rate(struct media *m, double fps);
 int media_command(struct media *m,const char *cmd);
 void media_health(struct media *m,struct media_health *h);

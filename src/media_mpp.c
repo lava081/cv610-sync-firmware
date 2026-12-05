@@ -34,6 +34,16 @@ static int save_bytes(const char *path,const void *data,size_t n){
     const uint8_t *p=data;size_t at=0;while(at<n){ssize_t k=write(fd,p+at,n-at);if(k<0&&errno==EINTR)continue;if(k<=0){close(fd);unlink(tmp);return -1;}at+=k;}
     int rc=fsync(fd);if(close(fd))rc=-1;if(!rc)rc=rename(tmp,path);if(rc)unlink(tmp);return rc;
 }
+static int isp_exposure_matches(const struct cam_config *c, const ot_isp_exposure_attr *checked)
+{
+    return checked->op_type == OT_OP_MODE_AUTO &&
+        checked->auto_attr.ae_mode == OT_ISP_AE_MODE_FIX_FRAME_RATE &&
+        checked->auto_attr.exp_time_range.min == c->exposure_us &&
+        checked->auto_attr.exp_time_range.max == c->exposure_us &&
+        checked->auto_attr.a_gain_range.max == c->gain_max_q10 &&
+        checked->auto_attr.d_gain_range.max == c->digital_gain_max_q10 &&
+        checked->auto_attr.ispd_gain_range.max == c->isp_gain_max_q10;
+}
 static int isp_apply(const struct cam_config *c){
     ot_isp_exposure_attr ae;ot_isp_wb_attr wb;ot_isp_csc_attr csc;ot_isp_drc_attr drc;ot_isp_nr_attr nr;ot_isp_sharpen_attr sharp;ot_isp_dehaze_attr dehaze;
     if(ss_mpi_isp_get_exposure_attr(0,&ae)||ss_mpi_isp_get_wb_attr(0,&wb)||ss_mpi_isp_get_csc_attr(0,&csc)||
@@ -47,11 +57,7 @@ static int isp_apply(const struct cam_config *c){
        ss_mpi_isp_set_drc_attr(0,&drc)||ss_mpi_isp_set_nr_attr(0,&nr)||ss_mpi_isp_set_sharpen_attr(0,&sharp)||ss_mpi_isp_set_dehaze_attr(0,&dehaze))return -1;
     if(!c->ae_auto){
         ot_isp_exposure_attr checked;
-        if(ss_mpi_isp_get_exposure_attr(0,&checked)||checked.op_type!=OT_OP_MODE_AUTO||
-           checked.auto_attr.ae_mode!=OT_ISP_AE_MODE_FIX_FRAME_RATE||
-           checked.auto_attr.exp_time_range.min!=c->exposure_us||checked.auto_attr.exp_time_range.max!=c->exposure_us||
-           checked.auto_attr.a_gain_range.max!=c->gain_max_q10||checked.auto_attr.d_gain_range.max!=c->digital_gain_max_q10||
-           checked.auto_attr.ispd_gain_range.max!=c->isp_gain_max_q10)return -1;
+        if(ss_mpi_isp_get_exposure_attr(0,&checked)||!isp_exposure_matches(c,&checked))return -1;
     }
     ot_isp_gamma_attr gamma;ot_isp_shading_attr shading;ot_isp_dp_dynamic_attr dp;ot_isp_ldci_attr ldci;
     if(ss_mpi_isp_get_gamma_attr(0,&gamma)||ss_mpi_isp_get_mesh_shading_attr(0,&shading)||ss_mpi_isp_get_dp_dynamic_attr(0,&dp)||ss_mpi_isp_get_ldci_attr(0,&ldci))return -1;
@@ -206,6 +212,26 @@ const char *media_name(void){return "hi3516cv610-mpp";}
 int media_apply(struct media *m,const struct cam_config *c){
     if(isp_apply(c))return -1;ot_vpss_chn_attr attr;if(ss_mpi_vpss_get_chn_attr(0,0,&attr))return -1;attr.mirror_en=c->mirror;attr.flip_en=c->flip;
     if(ss_mpi_vpss_set_chn_attr(0,0,&attr))return -1;m->config=*c;return 0;
+}
+int media_set_fixed_exposure(struct media *m, const struct cam_config *c)
+{
+    ot_isp_exposure_attr previous, next, checked;
+    if (ss_mpi_isp_get_exposure_attr(0, &previous))
+        return -EIO;
+    next = previous;
+    next.manual_attr.exp_time = c->exposure_us;
+    next.auto_attr.exp_time_range.min = c->exposure_us;
+    next.auto_attr.exp_time_range.max = c->exposure_us;
+    if (ss_mpi_isp_set_exposure_attr(0, &next) || ss_mpi_isp_get_exposure_attr(0, &checked) ||
+        !isp_exposure_matches(c, &checked)) {
+        if (ss_mpi_isp_set_exposure_attr(0, &previous) || ss_mpi_isp_get_exposure_attr(0, &checked) ||
+            !isp_exposure_matches(&m->config, &checked))
+            return -ENOTRECOVERABLE;
+        return -EIO;
+    }
+    m->config.exposure_level = c->exposure_level;
+    m->config.exposure_us = c->exposure_us;
+    return 0;
 }
 int media_set_capture_rate(struct media *m,double fps){
     if((strcmp(m->config.frame_sync,"software")&&strcmp(m->config.frame_sync,"external"))||fps<2.5||fps>30||fps*(m->config.exposure_us+500)>1000000.0)return -EINVAL;

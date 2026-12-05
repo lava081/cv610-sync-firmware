@@ -135,7 +135,7 @@ RTSP URL 为 `rtsp://ADDRESS:PORT/live`，单路 H.264 或 H.265，最多 4 个�
 
 MPP VENC PTS 按微秒约定映射 RTP 媒体时钟。原始值始终保留。VI 帧 PTS 与 VENC PTS 精确匹配后，通过 MPP 当前时基与本机时钟采样计算采集参考时间。`capture_pts_assumed=1` 时明确标记 `capture_assumed=true`、`timestamp_source=VI_PTS_ASSUMED_CAPTURE`；只有 PTP LOCKED 且映射有效时才标记 UTC 有效。不确定性计入时基采样预算与曝光时长。该标记表示在所列假设下的时间映射有效，不代表曝光精度经过台架标定。
 
-关闭该假设或匹配失败时，`capture_timestamp_ns=0`、来源为 `MPP_VENC_UNVERIFIED`、时间尺度 UNKNOWN、有效性 false、不确定性 `UINT64_MAX`。`clock_uncertainty_ns` 计入的时钟偏差、软件采样和曝光预算属于估计，不能排除网络非对称等未测量误差。编码及发送字段使用单调时钟。非零 `send_timestamp_ns` 表示交给传输层处理后的时刻，不保证已到达网卡或接收端。
+关闭该假设或匹配失败时，`capture_timestamp_ns=0`、来源为 `MPP_VENC_UNVERIFIED`、时间尺度 UNKNOWN、有效性 false、不确定性 `UINT64_MAX`。`clock_uncertainty_ns` 计入的时钟偏差、软件采样和曝光预算属于估计，不能排除网络非对称等未测量误差。MPP 暴露的曝光读数来自 ISP 状态采样。切换实时曝光后，本次服务运行使用历次切换前后的最大目标曝光与最近读数中较大的值计入曝光预算。编码及发送字段使用单调时钟。非零 `send_timestamp_ns` 表示交给传输层处理后的时刻，不保证已到达网卡或接收端。
 
 RTCP SR 将媒体时钟与发送时的系统墙钟估计相关联，不代表真实曝光 UTC。PTP LOCKED 状态也不自动使曝光时间有效。
 

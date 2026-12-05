@@ -60,9 +60,9 @@ build/host/test_venc_snapshot: tests/test_venc_snapshot.c include/venc_snapshot.
 	$(CC_HOST) $(COMMON_FLAGS) $(SDK_INCLUDES) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/arm/test_venc_snapshot: tests/test_venc_snapshot.c include/venc_snapshot.h include/camera.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(SDK_INCLUDES) $(filter %.c,$^) $(LDFLAGS) -o $@
-build/host/test_service_control: src/config.c src/deploy_config.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/host
+build/host/test_service_control: src/config.c src/deploy_config.c src/frame_sync.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/host
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
-build/arm/test_service_control: src/config.c src/deploy_config.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/arm
+build/arm/test_service_control: src/config.c src/deploy_config.c src/frame_sync.c tests/test_service_control.c include/camera.h include/service_control.h include/rtsp_control.h | build/arm
 	$(CROSS_COMPILE)gcc $(COMMON_FLAGS) $(ARM_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 build/host/test_capture_config: src/config.c src/deploy_config.c tests/test_capture_config.c include/camera.h | build/host
 	$(CC_HOST) $(COMMON_FLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@

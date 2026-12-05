@@ -47,7 +47,12 @@ void frame_servo_init(struct frame_servo *s, const struct cam_config *c)
     s->phase_us = c->frame_phase_us;
     s->tolerance_us = c->frame_tolerance_us;
     s->rate = c->fps;
-    s->max_rate = 1000000.0 / ((double)c->exposure_us + 500);
+    frame_servo_set_exposure(s, c->exposure_us);
+}
+
+void frame_servo_set_exposure(struct frame_servo *s, unsigned exposure_us)
+{
+    s->max_rate = 1000000.0 / ((double)exposure_us + 500);
     if (s->max_rate > 30)
         s->max_rate = 30;
 }

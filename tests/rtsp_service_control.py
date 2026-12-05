@@ -49,6 +49,7 @@ def exercise(arm):
                     assert time.monotonic() < deadline
                     time.sleep(.03)
             assert initial['active_config']['exposure_us'] == '10000'
+            assert initial['capabilities']['live_exposure_level'] is True
             try:
                 call('SET_PARAMETER', 'exposure_level: 5\r\n')
                 raise AssertionError('unauthenticated write allowed')
@@ -67,6 +68,20 @@ def exercise(arm):
                     assert '451' in str(error)
             before = deploy.read_bytes()
             try:
+                call('SET_PARAMETER', 'live_exposure_level: 2\r\n')
+                raise AssertionError('unauthenticated live write allowed')
+            except client.ControlError as error:
+                assert '401' in str(error)
+            assert call('SET_PARAMETER', 'live_exposure_level: 2\r\n', 'a' * 64) == {
+                'applied': True, 'live_exposure_level': 2, 'exposure_us': 3000,
+                'restart_required': False,
+            }
+            live = call('GET_PARAMETER', 'config\r\nactive_config\r\nhealth\r\nlive_exposure_level\r\n')
+            assert live['config']['exposure_us'] == '30000'
+            assert live['active_config']['exposure_us'] == '3000'
+            assert live['health']['exposure_us'] == 3000
+            assert live['live_exposure_level'] == {'level': 2, 'exposure_us': 3000}
+            try:
                 call('SET_PARAMETER', 'exposure_level: 3\r\nexposure_us: 10000\r\n', 'a' * 64)
                 raise AssertionError('conflicting exposure fields accepted')
             except client.ControlError as error:
@@ -77,6 +92,8 @@ def exercise(arm):
             assert 0 < frames['count'] <= 2 and frames['next_after_seq'] > 0
             paged = subprocess.run([sys.executable, str(ROOT / 'scripts/camera-control.py'), url, 'get', 'frames', '--after-seq', str(frames['next_after_seq']), '--limit', '2'], check=True, capture_output=True, text=True, timeout=5)
             assert json.loads(paged.stdout)['frames']['count'] <= 2
+            frame = call('GET_PARAMETER', 'frame\r\n')['frame']
+            assert frame['frame_seq'] >= frames['next_after_seq'] and frame['exposure_time_us'] == 3000
             call('SET_PARAMETER', 'action: idr\r\n', 'a' * 64)
             last = call('GET_PARAMETER', 'control_last_result\r\n')['control_last_result']
             assert last['action_id'] == 3 and last['result'] == 0 and not last['pending']

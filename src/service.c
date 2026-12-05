@@ -246,18 +246,21 @@ int main(int argc,char **argv){
     }
     int wd=watchdog.fd;if(wd>=0)flight_watchdog_result(0);
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
-    struct service_control remote={.active=&c,.config_path=config,.deploy_path=deploy,.boot=boot,.media=media,.frame=&meta,.frames=ring.frame,.frame_count=&ring.count,.frame_capacity=META_CAPACITY};
+    struct frame_servo servo;frame_servo_init(&servo,&c);
+    struct service_control remote={.active=&c,.config_path=config,.deploy_path=deploy,.boot=boot,.media=media,.frame=&meta,.servo=&servo,.frames=ring.frame,.frame_count=&ring.count,.frame_capacity=META_CAPACITY};
     service_control_token(&remote,control_token);
     rtsp_set_control(r,service_parameters,service_parameters_flushed,&remote);
     rtsp_set_control_authorizer(r,service_control_authorize);
     rtsp_set_control_cancel(r,service_parameters_cancelled);
-    struct frame_servo servo;frame_servo_init(&servo,&c);int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
+    int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
     if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)watchdog_finish(&watchdog,0);return diagnostic_exit(1);}
     uint64_t started=cam_now(CLOCK_MONOTONIC),last=started,period=0,hash_changed=started;unsigned errors=0;int rc=0;uint32_t last_hash=0;int content_warning=0;
     struct clock_sample previous_wall={0},wall={0};
     fprintf(stderr,"camera_service "CAM_VERSION" backend=%s rtsp=/live port=%u\n",media_name(),c.rtsp_port);
     while(!stopping){
-        uint64_t now=cam_now(CLOCK_MONOTONIC);rtsp_step(r,now);if(rtsp_take_idr_request(r))media_command(media,"idr");
+        uint64_t now=cam_now(CLOCK_MONOTONIC);rtsp_step(r,now);
+        if(remote.exposure_fault){fprintf(stderr,"E_ISP_EXPOSURE rollback failed; restarting pipeline\n");rc=1;break;}
+        if(rtsp_take_idr_request(r))media_command(media,"idr");
         int refresh=now-period>100000000ULL;
         if(refresh)ptp_read(&clock,dir,now);
         /* Invalidate a stepped clock before capture feedback or frame output,
@@ -306,7 +309,11 @@ int main(int argc,char **argv){
             frame_stamp(&timeline,&meta,frame.pts,cam_now(CLOCK_MONOTONIC),&clock);meta.exposure_us=frame.exposure_us;flight_context(timeline.seq,now);
             if(frame.capture_correlated&&c.capture_pts_assumed&&!meta.discontinuity){
                 meta.capture_assumed=1;meta.capture_ns=capture_utc(frame.capture_mono_ns,&wall);
-                if(meta.capture_ns){meta.monotonic_ns=frame.capture_mono_ns;meta.valid=clock.state==LOCKED;meta.uncertainty=meta.valid?clock.uncertainty+2000000+(uint64_t)frame.exposure_us*1000:UINT64_MAX;}
+                if(meta.capture_ns){
+                    unsigned exposure_budget=frame.exposure_us>remote.exposure_budget_us?frame.exposure_us:remote.exposure_budget_us;
+                    meta.monotonic_ns=frame.capture_mono_ns;meta.valid=clock.state==LOCKED;
+                    meta.uncertainty=meta.valid?clock.uncertainty+2000000+(uint64_t)exposure_budget*1000:UINT64_MAX;
+                }
             }
             struct frame_grid grid={0};
             meta.reference_source=reference.active?REFERENCE_GPIO_MONOTONIC:strcmp(c.frame_sync,"off")?REFERENCE_PTP_UTC:REFERENCE_NONE;
