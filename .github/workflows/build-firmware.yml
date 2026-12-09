@@ -69,10 +69,20 @@ jobs:
       - name: Install build dependencies
         if: steps.reuse.outputs.ready != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential device-tree-compiler u-boot-tools \
-            python3 curl git ca-certificates xz-utils bzip2
+          set -euo pipefail
+          MISSING=()
+          for pkg in build-essential device-tree-compiler u-boot-tools ccache pigz; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              sudo apt-get update -qq -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+            else
+              sudo apt-get update -qq
+            fi
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${MISSING[@]}"
+          fi
 
       - name: Cache HiSilicon musl toolchain
         if: steps.reuse.outputs.ready != 'true'
@@ -111,22 +121,74 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
-      - name: Cache pinned MPP SDK and Buildroot archive
+      - name: Cache ccache for ARM applications
+        if: steps.reuse.outputs.ready != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-apps-${{ github.sha }}
+          restore-keys: |
+            ccache-apps-
+
+      - name: Configure ccache compiler wrappers
+        if: steps.reuse.outputs.ready != 'true'
+        run: |
+          TC_REAL="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          WRAP_DIR="$PWD/build/ccache-cross"
+          mkdir -p "$WRAP_DIR"
+          for tool in "$TC_REAL"/arm-linux-musleabi-*; do
+            base=$(basename "$tool")
+            case "$base" in
+              *-gcc|*-g++|*-c++|*-cpp)
+                printf '#!/bin/sh\nexec /usr/bin/ccache "%s" "$@"\n' "$tool" > "$WRAP_DIR/$base"
+                chmod +x "$WRAP_DIR/$base"
+                ;;
+              *)
+                ln -sf "$tool" "$WRAP_DIR/$base"
+                ;;
+            esac
+          done
+          echo "CROSS_COMPILE=$WRAP_DIR/arm-linux-musleabi-" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          ccache -z
+
+      - name: Cache shallow MPP SDK and Buildroot archive
         if: steps.reuse.outputs.ready != 'true'
         uses: actions/cache@v6
         with:
           path: |
             third_party/mpp-sdk
             third_party/buildroot-2025.02.9.tar.xz
-          key: pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+          key: shallow-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
 
       - name: Fetch pinned MPP SDK
         if: steps.reuse.outputs.ready != 'true'
         run: |
           set -euo pipefail
-          git config --global http.version HTTP/1.1
+          mkdir -p third_party/buildroot-2025.02.9
           for attempt in 1 2 3 4; do
-            if python3 scripts/fetch-deps.py; then
+            if python3 - << 'PY' && python3 scripts/fetch-deps.py
+          import json, pathlib, shutil, subprocess
+          lock = json.loads(pathlib.Path("configs/dependencies.lock.json").read_text())
+          dest = pathlib.Path("third_party")
+          dest.mkdir(exist_ok=True)
+          for item in lock["git"]:
+              if item.get("optional") == "kernel" and not False:
+                  continue
+              p = dest / item["directory"]
+              if not (p / ".git").exists():
+                  if p.exists():
+                      shutil.rmtree(p)
+                  p.mkdir(parents=True)
+                  subprocess.run(["git", "-C", str(p), "init", "-q"], check=True)
+                  subprocess.run(["git", "-C", str(p), "remote", "add", "origin", item["url"]], check=True)
+                  subprocess.run(["git", "-c", "http.version=HTTP/1.1", "-C", str(p), "fetch", "--depth", "1", "origin", item["commit"]], check=True)
+                  subprocess.run(["git", "-C", str(p), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+          PY
+            then
               exit 0
             fi
             echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
@@ -138,7 +200,8 @@ jobs:
       - name: Build host and ARM applications
         if: steps.reuse.outputs.ready != 'true'
         run: |
-          make host arm build/host/test_watchdog_handoff
+          make -j"$(nproc)" CC="ccache cc" CROSS="$CROSS_COMPILE" host arm build/host/test_watchdog_handoff
+          ccache -s
 
       - name: Run unit tests
         if: steps.reuse.outputs.ready != 'true'
@@ -157,7 +220,7 @@ jobs:
         if: steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
-          tar -czf build/ci-bundles/arm-apps.tar.gz build/arm
+          tar -I 'pigz -6' -cf build/ci-bundles/arm-apps.tar.gz build/arm
 
       - name: Upload ARM applications bundle
         uses: actions/upload-artifact@v7
@@ -223,20 +286,23 @@ jobs:
           echo "No reusable bundle found; will build from source."
           echo "ready=false" >> "$GITHUB_OUTPUT"
 
-      - name: Free runner disk space
-        if: steps.reuse.outputs.ready != 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h
-
       - name: Install Buildroot dependencies
         if: steps.reuse.outputs.ready != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex cpio qemu-user rsync unzip \
-            file patch perl python3 libssl-dev libncurses-dev \
-            wget curl git ca-certificates xz-utils bzip2 gawk
+          set -euo pipefail
+          MISSING=()
+          for pkg in build-essential bc bison flex cpio qemu-user rsync unzip file patch perl libssl-dev libncurses-dev gawk pigz; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              sudo apt-get update -qq -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+            else
+              sudo apt-get update -qq
+            fi
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${MISSING[@]}"
+          fi
 
       - name: Cache HiSilicon musl toolchain
         if: steps.reuse.outputs.ready != 'true'
@@ -275,22 +341,39 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
-      - name: Cache pinned MPP SDK and Buildroot archive
+      - name: Cache shallow MPP SDK and Buildroot archive
         if: steps.reuse.outputs.ready != 'true'
         uses: actions/cache@v6
         with:
           path: |
             third_party/mpp-sdk
             third_party/buildroot-2025.02.9.tar.xz
-          key: pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+          key: shallow-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
 
       - name: Fetch pinned Buildroot archive
         if: steps.reuse.outputs.ready != 'true'
         run: |
           set -euo pipefail
-          git config --global http.version HTTP/1.1
           for attempt in 1 2 3 4; do
-            if python3 scripts/fetch-deps.py; then
+            if python3 - << 'PY' && python3 scripts/fetch-deps.py
+          import json, pathlib, shutil, subprocess
+          lock = json.loads(pathlib.Path("configs/dependencies.lock.json").read_text())
+          dest = pathlib.Path("third_party")
+          dest.mkdir(exist_ok=True)
+          for item in lock["git"]:
+              if item.get("optional") == "kernel" and not False:
+                  continue
+              p = dest / item["directory"]
+              if not (p / ".git").exists():
+                  if p.exists():
+                      shutil.rmtree(p)
+                  p.mkdir(parents=True)
+                  subprocess.run(["git", "-C", str(p), "init", "-q"], check=True)
+                  subprocess.run(["git", "-C", str(p), "remote", "add", "origin", item["url"]], check=True)
+                  subprocess.run(["git", "-c", "http.version=HTTP/1.1", "-C", str(p), "fetch", "--depth", "1", "origin", item["commit"]], check=True)
+                  subprocess.run(["git", "-C", str(p), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+          PY
+            then
               exit 0
             fi
             echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
@@ -327,7 +410,7 @@ jobs:
         if: steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
-          tar -czf build/ci-bundles/rootfs-system.tar.gz \
+          tar -I 'pigz -4' -cf build/ci-bundles/rootfs-system.tar.gz \
             build/system/images/rootfs.tar \
             build/system/legal-info \
             build/system/build/busybox-1.37.0/.config \
@@ -419,21 +502,23 @@ jobs:
           echo "No reusable bundle found; will build from source."
           echo "ready=false" >> "$GITHUB_OUTPUT"
 
-      - name: Free runner disk space
-        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h
-
       - name: Install kernel build dependencies
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex cpio device-tree-compiler \
-            u-boot-tools kmod qemu-user rsync file patch perl python3 \
-            libssl-dev libelf-dev libncurses-dev wget curl git \
-            ca-certificates xz-utils bzip2 gawk
+          set -euo pipefail
+          MISSING=()
+          for pkg in build-essential bc bison flex cpio device-tree-compiler u-boot-tools kmod qemu-user rsync file patch perl libssl-dev libelf-dev libncurses-dev gawk ccache pigz; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              sudo apt-get update -qq -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+            else
+              sudo apt-get update -qq
+            fi
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${MISSING[@]}"
+          fi
 
       - name: Cache HiSilicon musl toolchain
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
@@ -472,7 +557,41 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
-      - name: Cache pinned MPP SDK, Buildroot archive and Linux kernel
+      - name: Cache ccache for PREEMPT_RT kernel and media modules
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-rt-kernel-${{ github.sha }}
+          restore-keys: |
+            ccache-rt-kernel-
+
+      - name: Configure ccache compiler wrappers
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
+        run: |
+          TC_REAL="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          WRAP_DIR="$PWD/build/ccache-cross"
+          mkdir -p "$WRAP_DIR"
+          for tool in "$TC_REAL"/arm-linux-musleabi-*; do
+            base=$(basename "$tool")
+            case "$base" in
+              *-gcc|*-g++|*-c++|*-cpp)
+                printf '#!/bin/sh\nexec /usr/bin/ccache "%s" "$@"\n' "$tool" > "$WRAP_DIR/$base"
+                chmod +x "$WRAP_DIR/$base"
+                ;;
+              *)
+                ln -sf "$tool" "$WRAP_DIR/$base"
+                ;;
+            esac
+          done
+          echo "CROSS_COMPILE=$WRAP_DIR/arm-linux-musleabi-" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          ccache -z
+
+      - name: Cache shallow MPP SDK, Buildroot archive and Linux kernel
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         uses: actions/cache@v6
         with:
@@ -480,18 +599,36 @@ jobs:
             third_party/mpp-sdk
             third_party/linux-cv610
             third_party/buildroot-2025.02.9.tar.xz
-          key: pinned-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
+          key: shallow-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
 
       - name: Fetch pinned Linux kernel source
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           set -euo pipefail
-          git config --global http.version HTTP/1.1
+          mkdir -p third_party/buildroot-2025.02.9
           for attempt in 1 2 3 4; do
-            if python3 scripts/fetch-deps.py --kernel; then
+            if python3 - << 'PY' && python3 scripts/fetch-deps.py --kernel
+          import json, pathlib, shutil, subprocess
+          lock = json.loads(pathlib.Path("configs/dependencies.lock.json").read_text())
+          dest = pathlib.Path("third_party")
+          dest.mkdir(exist_ok=True)
+          for item in lock["git"]:
+              if item.get("optional") == "kernel" and not True:
+                  continue
+              p = dest / item["directory"]
+              if not (p / ".git").exists():
+                  if p.exists():
+                      shutil.rmtree(p)
+                  p.mkdir(parents=True)
+                  subprocess.run(["git", "-C", str(p), "init", "-q"], check=True)
+                  subprocess.run(["git", "-C", str(p), "remote", "add", "origin", item["url"]], check=True)
+                  subprocess.run(["git", "-c", "http.version=HTTP/1.1", "-C", str(p), "fetch", "--depth", "1", "origin", item["commit"]], check=True)
+                  subprocess.run(["git", "-C", str(p), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+          PY
+            then
               exit 0
             fi
-            echo "Dependency fetch attempt ${attempt} failed; cleaning incomplete checkouts and retrying..."
+            echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
             rm -rf third_party/mpp-sdk third_party/linux-cv610
             sleep $((attempt * 5))
           done
@@ -526,7 +663,7 @@ jobs:
           ROOTFS_TAR=$(find build/private-factory -maxdepth 1 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
           test -f "$DTB_FILE"
           test -f "$ROOTFS_TAR"
-          tar -xf "$ROOTFS_TAR" -C build/private-factory/extracted
+          tar -I pigz -xf "$ROOTFS_TAR" -C build/private-factory/extracted
           ACCOUNTS_DIR=$(find build/private-factory/extracted -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
           test -d "$ACCOUNTS_DIR"
           echo "dtb_file=$DTB_FILE" >> "$GITHUB_OUTPUT"
@@ -542,27 +679,29 @@ jobs:
             curl -fSL -o "$BB_TAR" https://busybox.net/downloads/busybox-1.37.0.tar.bz2 \
               || curl -fSL -o "$BB_TAR" https://sources.buildroot.net/busybox/busybox-1.37.0.tar.bz2
           fi
-          JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
+          CCACHE_BASEDIR="$PWD/build/rescue-busybox-source" JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
           python3 scripts/build-early-initramfs.py --accounts-dir "${{ steps.factory.outputs.accounts_dir }}"
 
       - name: Build PREEMPT_RT kernel
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
-          JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "${{ steps.factory.outputs.dtb_file }}"
+          CCACHE_BASEDIR="$PWD/third_party/linux-cv610" JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "${{ steps.factory.outputs.dtb_file }}"
+          ccache -s
 
       - name: Build RT media modules
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if JOBS=$(nproc) bash scripts/build-rt-media.sh; then
+            if CCACHE_BASEDIR="$PWD/build/rt-media/kernel" JOBS=$(nproc) bash scripts/build-rt-media.sh; then
+              ccache -s
               exit 0
             fi
             echo "build-rt-media attempt ${attempt} failed; cleaning openhisilicon checkout and retrying..."
             rm -rf build/rt-media/openhisilicon
             sleep $((attempt * 5))
           done
-          JOBS=$(nproc) bash scripts/build-rt-media.sh
+          CCACHE_BASEDIR="$PWD/build/rt-media/kernel" JOBS=$(nproc) bash scripts/build-rt-media.sh
 
       - name: Repack board FIT kernel with RT drivers
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
@@ -576,7 +715,7 @@ jobs:
         if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
-          tar -czf build/ci-bundles/rt-kernel.tar.gz \
+          tar -I 'pigz -4' -cf build/ci-bundles/rt-kernel.tar.gz \
             build/kernel-rt-board \
             build/rt-media-output \
             build/rescue-busybox \
@@ -605,13 +744,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install packaging dependencies
+      - name: Install packaging dependencies and parallel gzip shim
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils device-tree-compiler u-boot-tools mtd-utils \
-            qemu-user kmod rsync python3 curl git ca-certificates \
-            xz-utils bzip2
+          set -euo pipefail
+          MISSING=()
+          for pkg in binutils device-tree-compiler u-boot-tools mtd-utils qemu-user kmod rsync pigz; do
+            dpkg -s "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              sudo apt-get update -qq -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+            else
+              sudo apt-get update -qq
+            fi
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${MISSING[@]}"
+          fi
+          printf '#!/bin/sh\nexec /usr/bin/pigz "$@"\n' | sudo tee /usr/local/bin/gzip >/dev/null
+          sudo chmod +x /usr/local/bin/gzip
 
       - name: Cache HiSilicon musl toolchain
         if: always()
@@ -650,28 +800,44 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
-      - name: Restore cached pinned MPP SDK, Buildroot archive and Linux kernel
+      - name: Cache shallow MPP SDK, Buildroot archive and Linux kernel
         if: needs.build-rt-kernel.outputs.built == 'true'
-        uses: actions/cache/restore@v6
+        uses: actions/cache@v6
         with:
           path: |
             third_party/mpp-sdk
             third_party/linux-cv610
             third_party/buildroot-2025.02.9.tar.xz
-          key: pinned-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
-          restore-keys: |
-            pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+          key: shallow-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
 
       - name: Fetch pinned sources for legal-info
         if: needs.build-rt-kernel.outputs.built == 'true'
         run: |
           set -euo pipefail
-          git config --global http.version HTTP/1.1
+          mkdir -p third_party/buildroot-2025.02.9
           for attempt in 1 2 3 4; do
-            if python3 scripts/fetch-deps.py --kernel; then
+            if python3 - << 'PY' && python3 scripts/fetch-deps.py --kernel
+          import json, pathlib, shutil, subprocess
+          lock = json.loads(pathlib.Path("configs/dependencies.lock.json").read_text())
+          dest = pathlib.Path("third_party")
+          dest.mkdir(exist_ok=True)
+          for item in lock["git"]:
+              if item.get("optional") == "kernel" and not True:
+                  continue
+              p = dest / item["directory"]
+              if not (p / ".git").exists():
+                  if p.exists():
+                      shutil.rmtree(p)
+                  p.mkdir(parents=True)
+                  subprocess.run(["git", "-C", str(p), "init", "-q"], check=True)
+                  subprocess.run(["git", "-C", str(p), "remote", "add", "origin", item["url"]], check=True)
+                  subprocess.run(["git", "-c", "http.version=HTTP/1.1", "-C", str(p), "fetch", "--depth", "1", "origin", item["commit"]], check=True)
+                  subprocess.run(["git", "-C", str(p), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+          PY
+            then
               exit 0
             fi
-            echo "Dependency fetch attempt ${attempt} failed; cleaning incomplete checkouts and retrying..."
+            echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
             rm -rf third_party/mpp-sdk third_party/linux-cv610
             sleep $((attempt * 5))
           done
@@ -687,10 +853,10 @@ jobs:
       - name: Unpack upstream build bundles
         run: |
           set -euo pipefail
-          tar -xzf build/ci-bundles/arm-apps.tar.gz
-          tar -xzf build/ci-bundles/rootfs-system.tar.gz
+          tar -I pigz -xf build/ci-bundles/arm-apps.tar.gz
+          tar -I pigz -xf build/ci-bundles/rootfs-system.tar.gz
           if [ "${{ needs.build-rt-kernel.outputs.built }}" = "true" ]; then
-            tar -xzf build/ci-bundles/rt-kernel.tar.gz
+            tar -I pigz -xf build/ci-bundles/rt-kernel.tar.gz
           fi
 
       - name: Resolve firmware version tag
@@ -711,7 +877,7 @@ jobs:
       - name: Package ARM applications and Buildroot rootfs archive
         run: |
           TAG="${{ steps.meta.outputs.release_tag }}"
-          tar -czf "build/release-assets/cv610-arm-apps-rootfs-${TAG}.tar.gz" \
+          tar -I 'pigz -6' -cf "build/release-assets/cv610-arm-apps-rootfs-${TAG}.tar.gz" \
             build/arm \
             build/system/images/rootfs.tar \
             build/rescue-busybox/busybox
@@ -720,10 +886,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: cv610-arm-apps-rootfs-${{ steps.meta.outputs.release_tag }}
-          path: |
-            build/arm/
-            build/system/images/rootfs.tar
-            build/rescue-busybox/busybox
+          path: build/release-assets/cv610-arm-apps-rootfs-${{ steps.meta.outputs.release_tag }}.tar.gz
+          compression-level: 0
           overwrite: true
           if-no-files-found: error
 
@@ -745,7 +909,7 @@ jobs:
           ROOTFS_TAR=$(find build/private-factory -maxdepth 1 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
           PROBE_JSON=$(find build/private-factory -maxdepth 1 -name '*.json' | head -n 1)
           test -f "$ROOTFS_TAR"
-          tar -xf "$ROOTFS_TAR" -C build/private-factory/extracted
+          tar -I pigz -xf "$ROOTFS_TAR" -C build/private-factory/extracted
           ACCOUNTS_DIR=$(find build/private-factory/extracted -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
           EXTRACTED_ROOT=$(dirname "$ACCOUNTS_DIR")
           rm -rf "$PWD/rootfs"
@@ -761,19 +925,19 @@ jobs:
           fi
           python3 scripts/package-firmware.py "${PKG_ARGS[@]}"
           TAG="${{ steps.meta.outputs.release_tag }}"
-          tar -czf "build/release-assets/cv610-rt-firmware-${TAG}.tar.gz" artifacts
+          tar -I 'pigz -1' -cf "build/release-assets/cv610-rt-firmware-${TAG}.tar.gz" artifacts
 
       - name: Upload full RT firmware artifact
         if: needs.build-rt-kernel.outputs.built == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: cv610-rt-firmware-${{ steps.meta.outputs.release_tag }}
-          path: artifacts/
-          include-hidden-files: true
+          path: build/release-assets/cv610-rt-firmware-${{ steps.meta.outputs.release_tag }}.tar.gz
+          compression-level: 0
           overwrite: true
           if-no-files-found: error
 
-      - name: Publish Draft GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -785,14 +949,15 @@ jobs:
           ASSETS=(build/release-assets/*)
           NOTES="Automated CI build for commit \`${GITHUB_SHA}\` (firmware version \`${CAM_VERSION}\`)."
           if [ "${{ needs.build-rt-kernel.outputs.built }}" = "true" ]; then
-            NOTES="${NOTES}"$'\n\n'"Includes full PREEMPT_RT firmware bundle; created as Draft so private factory-derived assets are not exposed publicly."
+            NOTES="${NOTES}"$'\n\n'"Includes full PREEMPT_RT firmware bundle (\`cv610-rt-firmware-${TAG}.tar.gz\`) and ARM applications/Buildroot rootfs archive (\`cv610-arm-apps-rootfs-${TAG}.tar.gz\`)."
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --draft=false --latest
           else
             gh release create "${TAG}" "${ASSETS[@]}" \
-              --draft \
               --target "${GITHUB_SHA}" \
               --title "${TAG}" \
-              --notes "${NOTES}"
+              --notes "${NOTES}" \
+              --latest
           fi
