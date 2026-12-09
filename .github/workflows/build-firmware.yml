@@ -115,10 +115,11 @@ jobs:
           mkdir -p build/private-factory/rootfs
           GH_TOKEN="$FACTORY_ASSETS_TOKEN" gh release download \
             --repo lava081/cv610-factory-dump \
+            --pattern '*' \
             --dir build/private-factory \
             --clobber
           DTB_FILE=$(find build/private-factory -maxdepth 2 -name '*.dtb' | head -n 1)
-          ROOTFS_TAR=$(find build/private-factory -maxdepth 2 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) | head -n 1)
+          ROOTFS_TAR=$(find build/private-factory -maxdepth 2 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
           PROBE_JSON=$(find build/private-factory -maxdepth 2 -name '*.json' | head -n 1)
           test -f "$DTB_FILE"
           test -f "$ROOTFS_TAR"
