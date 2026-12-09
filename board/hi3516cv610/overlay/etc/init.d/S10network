@@ -10,6 +10,10 @@ address=$(camera_ctl -c "$cfg" get ip) || exit 1
 netmask=$(camera_ctl -c "$cfg" get netmask) || exit 1
 gateway=$(camera_ctl -c "$cfg" get gateway) || exit 1
 ifconfig lo 127.0.0.1 up
+if [ "$address" != 192.168.1.168 ]; then
+    # Demote early-rescue 192.168.1.168 so the deployment IP is always primary (PTP/business traffic).
+    ip addr del 192.168.1.168/24 dev "$interface" 2>/dev/null || true
+fi
 ifconfig "$interface" "$address" netmask "$netmask" up || exit 1
 # Keep the board's original maintenance address reachable in the new rootfs.
 # This alias does not write factory files or replace the configured primary IP.

@@ -12,7 +12,7 @@
   "capture": {
     "mode": "synchronized",
     "phase_us": 0,
-    "tolerance_us": 50,
+    "tolerance_us": 1000,
     "gate_unsynced": true,
     "trigger_edge": "rising",
     "exposure_level": 3,
