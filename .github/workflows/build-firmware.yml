@@ -10,27 +10,21 @@ permissions:
   contents: write
 
 jobs:
-  build-firmware:
+  build-apps:
+    name: ARM Apps & Unit Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex cpio device-tree-compiler \
-            u-boot-tools mtd-utils qemu-user rsync unzip file patch perl \
-            python3 libssl-dev libelf-dev libncurses-dev wget curl git \
-            ca-certificates xz-utils bzip2 gawk
+            build-essential device-tree-compiler u-boot-tools \
+            python3 curl git ca-certificates xz-utils bzip2
 
       - name: Cache HiSilicon musl toolchain
         id: cache-toolchain
@@ -68,13 +62,101 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
-      - name: Verify toolchain
+      - name: Fetch pinned MPP SDK
         run: |
-          ./gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-gcc --version
+          python3 scripts/fetch-deps.py
 
-      - name: Fetch pinned public dependencies
+      - name: Build host and ARM applications
         run: |
-          python3 scripts/fetch-deps.py --kernel
+          make host arm build/host/test_watchdog_handoff
+
+      - name: Run unit tests
+        run: |
+          build/host/test_core
+          build/host/test_frame_sync
+          build/host/test_capture_config
+          build/host/test_gpio_reference
+          build/host/test_clock_check
+          build/host/test_flight_recorder
+          build/host/test_watchdog_handoff
+          python3 -m unittest tests/test_kernel_board.py
+          python3 tests/test_factory_preserve.py
+
+      - name: Pack ARM applications bundle
+        run: |
+          mkdir -p build/ci-bundles
+          tar -czf build/ci-bundles/arm-apps.tar.gz build/arm
+
+      - name: Upload ARM applications bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-arm-apps
+          path: build/ci-bundles/arm-apps.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  build-rootfs:
+    name: Buildroot Rootfs & Rescue BusyBox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install Buildroot dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex cpio qemu-user rsync unzip \
+            file patch perl python3 libssl-dev libncurses-dev \
+            wget curl git ca-certificates xz-utils bzip2 gawk
+
+      - name: Cache HiSilicon musl toolchain
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: gcc-20250305-arm-v01c02-linux-musleabi
+          key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
+
+      - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
+          OID=$(echo "$POINTER" | grep -oE 'oid sha256:[a-f0-9]+' | cut -d: -f2)
+          SIZE=$(echo "$POINTER" | grep -oE 'size [0-9]+' | awk '{print $2}')
+          DL_URL=$(curl -sS -X POST 'https://gitcode.com/HiSpark/Hi3516CV610.git/info/lfs/objects/batch' \
+            -H 'Content-Type: application/vnd.git-lfs+json' \
+            -H 'Accept: application/vnd.git-lfs+json' \
+            -d "{\"operation\":\"download\",\"objects\":[{\"oid\":\"$OID\",\"size\":$SIZE}]}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['objects'][0]['actions']['download']['href'])")
+          curl -fSL -o /tmp/gcc-toolchain.tgz "$DL_URL"
+          echo "${OID}  /tmp/gcc-toolchain.tgz" | sha256sum -c -
+          mkdir -p /tmp/tc-unpack gcc-20250305-arm-v01c02-linux-musleabi
+          tar -xzf /tmp/gcc-toolchain.tgz -C /tmp/tc-unpack
+          TC_GCC=$(find /tmp/tc-unpack -type f -name '*-musleabi-gcc' | head -n 1)
+          TC_ROOT=$(dirname "$(dirname "$TC_GCC")")
+          mv "$TC_ROOT" gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc
+          rm -rf /tmp/gcc-toolchain.tgz /tmp/tc-unpack
+          TC_BIN="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          if [ ! -e "$TC_BIN/arm-linux-musleabi-gcc" ]; then
+            for tool in "$TC_BIN"/arm-v01c02-linux-musleabi-*; do
+              base=$(basename "$tool")
+              ln -sf "$base" "$TC_BIN/${base/arm-v01c02-linux-musleabi-/arm-linux-musleabi-}"
+            done
+          fi
+          "$TC_BIN/arm-linux-musleabi-gcc" --version
+
+      - name: Fetch pinned Buildroot archive
+        run: |
+          python3 scripts/fetch-deps.py
 
       - name: Cache Buildroot downloads
         uses: actions/cache@v6
@@ -84,90 +166,286 @@ jobs:
           restore-keys: |
             buildroot-dl-
 
-      - name: Build host and ARM applications
-        run: |
-          make host arm build/host/test_watchdog_handoff
-          build/host/test_core
-          build/host/test_frame_sync
-          build/host/test_capture_config
-          build/host/test_gpio_reference
-          build/host/test_clock_check
-          build/host/test_flight_recorder
-          build/host/test_watchdog_handoff
-          python3 -m unittest tests/test_kernel_board.py
-
-      - name: Build Buildroot rootfs and rescue BusyBox
+      - name: Build Buildroot rootfs
         run: |
           JOBS=$(nproc) bash scripts/build-system.sh
+
+      - name: Generate Buildroot legal-info
+        run: |
+          JOBS=$(nproc) bash scripts/build-system.sh legal-info
+
+      - name: Build static rescue BusyBox
+        run: |
           JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
 
-      - name: Build full RT kernel, media modules and firmware package
-        id: full-rt
+      - name: Pack Buildroot rootfs and legal-info bundle
+        run: |
+          mkdir -p build/ci-bundles
+          tar -czf build/ci-bundles/rootfs-system.tar.gz \
+            build/system/images/rootfs.tar \
+            build/system/legal-info \
+            build/system/build/busybox-1.37.0/.config \
+            build/rescue-busybox \
+            third_party/buildroot-2025.02.9/dl/busybox/busybox-1.37.0.tar.bz2
+
+      - name: Upload Buildroot rootfs bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-rootfs
+          path: build/ci-bundles/rootfs-system.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  build-rt-kernel:
+    name: PREEMPT_RT Kernel & Media Modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      built: ${{ steps.check-secret.outputs.enabled }}
+
+    steps:
+      - name: Check FACTORY_ASSETS_TOKEN configuration
+        id: check-secret
         env:
           FACTORY_ASSETS_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
         run: |
-          set -euo pipefail
           if [ -z "${FACTORY_ASSETS_TOKEN:-}" ]; then
-            echo "FACTORY_ASSETS_TOKEN secret is not configured; skipping private RT kernel and firmware packaging stage."
-            echo "built=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "FACTORY_ASSETS_TOKEN secret is not configured; skipping private RT kernel job."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
-          mkdir -p build/private-factory/rootfs
-          GH_TOKEN="$FACTORY_ASSETS_TOKEN" gh release download \
+
+      - name: Checkout repository
+        if: steps.check-secret.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install kernel build dependencies
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex cpio device-tree-compiler \
+            u-boot-tools kmod qemu-user rsync file patch perl python3 \
+            libssl-dev libelf-dev libncurses-dev wget curl git \
+            ca-certificates xz-utils bzip2 gawk
+
+      - name: Cache HiSilicon musl toolchain
+        if: steps.check-secret.outputs.enabled == 'true'
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: gcc-20250305-arm-v01c02-linux-musleabi
+          key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
+
+      - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
+        if: steps.check-secret.outputs.enabled == 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
+          OID=$(echo "$POINTER" | grep -oE 'oid sha256:[a-f0-9]+' | cut -d: -f2)
+          SIZE=$(echo "$POINTER" | grep -oE 'size [0-9]+' | awk '{print $2}')
+          DL_URL=$(curl -sS -X POST 'https://gitcode.com/HiSpark/Hi3516CV610.git/info/lfs/objects/batch' \
+            -H 'Content-Type: application/vnd.git-lfs+json' \
+            -H 'Accept: application/vnd.git-lfs+json' \
+            -d "{\"operation\":\"download\",\"objects\":[{\"oid\":\"$OID\",\"size\":$SIZE}]}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['objects'][0]['actions']['download']['href'])")
+          curl -fSL -o /tmp/gcc-toolchain.tgz "$DL_URL"
+          echo "${OID}  /tmp/gcc-toolchain.tgz" | sha256sum -c -
+          mkdir -p /tmp/tc-unpack gcc-20250305-arm-v01c02-linux-musleabi
+          tar -xzf /tmp/gcc-toolchain.tgz -C /tmp/tc-unpack
+          TC_GCC=$(find /tmp/tc-unpack -type f -name '*-musleabi-gcc' | head -n 1)
+          TC_ROOT=$(dirname "$(dirname "$TC_GCC")")
+          mv "$TC_ROOT" gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc
+          rm -rf /tmp/gcc-toolchain.tgz /tmp/tc-unpack
+          TC_BIN="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          if [ ! -e "$TC_BIN/arm-linux-musleabi-gcc" ]; then
+            for tool in "$TC_BIN"/arm-v01c02-linux-musleabi-*; do
+              base=$(basename "$tool")
+              ln -sf "$base" "$TC_BIN/${base/arm-v01c02-linux-musleabi-/arm-linux-musleabi-}"
+            done
+          fi
+          "$TC_BIN/arm-linux-musleabi-gcc" --version
+
+      - name: Fetch pinned Linux kernel source
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          python3 scripts/fetch-deps.py --kernel
+
+      - name: Restore Buildroot downloads cache for BusyBox source
+        if: steps.check-secret.outputs.enabled == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: third_party/buildroot-2025.02.9/dl
+          key: buildroot-dl-${{ hashFiles('configs/cv610_defconfig', 'configs/dependencies.lock.json') }}
+          restore-keys: |
+            buildroot-dl-
+
+      - name: Download private factory dump assets
+        if: steps.check-secret.outputs.enabled == 'true'
+        id: factory
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/private-factory/extracted
+          gh release download \
             --repo lava081/cv610-factory-dump \
             --pattern '*' \
             --dir build/private-factory \
             --clobber
-          DTB_FILE=$(find build/private-factory -maxdepth 2 -name '*.dtb' | head -n 1)
-          ROOTFS_TAR=$(find build/private-factory -maxdepth 2 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
-          PROBE_JSON=$(find build/private-factory -maxdepth 2 -name '*.json' | head -n 1)
+          if [ -f build/private-factory/rootfs.tar.gz.sha256 ]; then
+            (cd build/private-factory && sha256sum -c rootfs.tar.gz.sha256)
+          fi
+          DTB_FILE=$(find build/private-factory -maxdepth 1 -name '*.dtb' | head -n 1)
+          ROOTFS_TAR=$(find build/private-factory -maxdepth 1 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
           test -f "$DTB_FILE"
           test -f "$ROOTFS_TAR"
-          tar -xf "$ROOTFS_TAR" -C build/private-factory/rootfs
-          ACCOUNTS_DIR=$(find build/private-factory/rootfs -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
-          FACTORY_ROOT=$(dirname "$ACCOUNTS_DIR")
-          python3 scripts/build-early-initramfs.py --accounts-dir "$ACCOUNTS_DIR"
-          JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "$DTB_FILE"
-          JOBS=$(nproc) bash scripts/build-rt-media.sh
-          python3 scripts/repack-board-kernel.py \
-            --board-dtb "$DTB_FILE" \
-            --rt-drivers build/rt-media-output \
-            --output-dir build/kernel-rt-board
-          PKG_ARGS=(
-            --kernel-dir build/kernel-rt-board
-            --rt-media-dir build/rt-media-output
-            --factory-root "$FACTORY_ROOT"
-            --factory-backup-record "$ROOTFS_TAR"
-          )
-          if [ -n "${PROBE_JSON:-}" ] && [ -f "$PROBE_JSON" ]; then
-            PKG_ARGS+=(--geometry-from "$PROBE_JSON" --ubi-device ubi0)
-          fi
-          python3 scripts/package-firmware.py "${PKG_ARGS[@]}"
-          echo "built=true" >> "$GITHUB_OUTPUT"
+          tar -xf "$ROOTFS_TAR" -C build/private-factory/extracted
+          ACCOUNTS_DIR=$(find build/private-factory/extracted -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
+          test -d "$ACCOUNTS_DIR"
+          echo "dtb_file=$DTB_FILE" >> "$GITHUB_OUTPUT"
+          echo "accounts_dir=$ACCOUNTS_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Upload ARM applications and Buildroot rootfs
-        uses: actions/upload-artifact@v7
-        with:
-          name: cv610-arm-apps-rootfs-${{ github.sha }}
-          path: |
-            build/arm/
-            build/system/images/rootfs.tar
-            build/rescue-busybox/busybox
-          if-no-files-found: error
-
-      - name: Upload full RT firmware artifacts
-        if: steps.full-rt.outputs.built == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: cv610-rt-firmware-${{ github.sha }}
-          path: artifacts/
-          if-no-files-found: error
-
-      - name: Publish Draft GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build rescue BusyBox and authenticated early initramfs
+        if: steps.check-secret.outputs.enabled == 'true'
         run: |
           set -euo pipefail
+          BB_TAR="third_party/buildroot-2025.02.9/dl/busybox/busybox-1.37.0.tar.bz2"
+          if [ ! -f "$BB_TAR" ]; then
+            mkdir -p "$(dirname "$BB_TAR")"
+            curl -fSL -o "$BB_TAR" https://busybox.net/downloads/busybox-1.37.0.tar.bz2 \
+              || curl -fSL -o "$BB_TAR" https://sources.buildroot.net/busybox/busybox-1.37.0.tar.bz2
+          fi
+          JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
+          python3 scripts/build-early-initramfs.py --accounts-dir "${{ steps.factory.outputs.accounts_dir }}"
+
+      - name: Build PREEMPT_RT kernel
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "${{ steps.factory.outputs.dtb_file }}"
+
+      - name: Build RT media modules
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          JOBS=$(nproc) bash scripts/build-rt-media.sh
+
+      - name: Repack board FIT kernel with RT drivers
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          python3 scripts/repack-board-kernel.py \
+            --board-dtb "${{ steps.factory.outputs.dtb_file }}" \
+            --rt-drivers build/rt-media-output \
+            --output-dir build/kernel-rt-board
+
+      - name: Pack RT kernel and media modules bundle
+        if: steps.check-secret.outputs.enabled == 'true'
+        run: |
+          mkdir -p build/ci-bundles
+          tar -czf build/ci-bundles/rt-kernel.tar.gz \
+            build/kernel-rt-board \
+            build/rt-media-output \
+            build/rescue-busybox \
+            third_party/buildroot-2025.02.9/dl/busybox/busybox-1.37.0.tar.bz2
+
+      - name: Upload RT kernel and media modules bundle
+        if: steps.check-secret.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-rt-kernel
+          path: build/ci-bundles/rt-kernel.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  package-and-release:
+    name: Package Firmware & Publish Release
+    needs:
+      - build-apps
+      - build-rootfs
+      - build-rt-kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils device-tree-compiler u-boot-tools mtd-utils \
+            qemu-user kmod rsync python3 curl git ca-certificates \
+            xz-utils bzip2
+
+      - name: Cache HiSilicon musl toolchain
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: gcc-20250305-arm-v01c02-linux-musleabi
+          key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
+
+      - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
+          OID=$(echo "$POINTER" | grep -oE 'oid sha256:[a-f0-9]+' | cut -d: -f2)
+          SIZE=$(echo "$POINTER" | grep -oE 'size [0-9]+' | awk '{print $2}')
+          DL_URL=$(curl -sS -X POST 'https://gitcode.com/HiSpark/Hi3516CV610.git/info/lfs/objects/batch' \
+            -H 'Content-Type: application/vnd.git-lfs+json' \
+            -H 'Accept: application/vnd.git-lfs+json' \
+            -d "{\"operation\":\"download\",\"objects\":[{\"oid\":\"$OID\",\"size\":$SIZE}]}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['objects'][0]['actions']['download']['href'])")
+          curl -fSL -o /tmp/gcc-toolchain.tgz "$DL_URL"
+          echo "${OID}  /tmp/gcc-toolchain.tgz" | sha256sum -c -
+          mkdir -p /tmp/tc-unpack gcc-20250305-arm-v01c02-linux-musleabi
+          tar -xzf /tmp/gcc-toolchain.tgz -C /tmp/tc-unpack
+          TC_GCC=$(find /tmp/tc-unpack -type f -name '*-musleabi-gcc' | head -n 1)
+          TC_ROOT=$(dirname "$(dirname "$TC_GCC")")
+          mv "$TC_ROOT" gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc
+          rm -rf /tmp/gcc-toolchain.tgz /tmp/tc-unpack
+          TC_BIN="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          if [ ! -e "$TC_BIN/arm-linux-musleabi-gcc" ]; then
+            for tool in "$TC_BIN"/arm-v01c02-linux-musleabi-*; do
+              base=$(basename "$tool")
+              ln -sf "$base" "$TC_BIN/${base/arm-v01c02-linux-musleabi-/arm-linux-musleabi-}"
+            done
+          fi
+          "$TC_BIN/arm-linux-musleabi-gcc" --version
+
+      - name: Fetch pinned sources for legal-info
+        if: needs.build-rt-kernel.outputs.built == 'true'
+        run: |
+          python3 scripts/fetch-deps.py --kernel
+
+      - name: Download ARM apps and Buildroot rootfs bundles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-*
+          path: build/ci-bundles
+          merge-multiple: true
+
+      - name: Unpack upstream build bundles
+        run: |
+          set -euo pipefail
+          tar -xzf build/ci-bundles/arm-apps.tar.gz
+          tar -xzf build/ci-bundles/rootfs-system.tar.gz
+          if [ "${{ needs.build-rt-kernel.outputs.built }}" = "true" ]; then
+            tar -xzf build/ci-bundles/rt-kernel.tar.gz
+          fi
+
+      - name: Resolve firmware version tag
+        id: meta
+        run: |
           CAM_VERSION=$(python3 - << 'PY'
           import pathlib, re
           m = re.search(r'^#define CAM_VERSION "([^"]+)"$', pathlib.Path("include/camera.h").read_text(), re.M)
@@ -176,28 +454,95 @@ jobs:
           )
           SHORT_SHA="${GITHUB_SHA::7}"
           RELEASE_TAG="${CAM_VERSION}-${SHORT_SHA}"
+          echo "cam_version=${CAM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           mkdir -p build/release-assets
-          tar -czf "build/release-assets/cv610-arm-apps-rootfs-${RELEASE_TAG}.tar.gz" \
+
+      - name: Package ARM applications and Buildroot rootfs archive
+        run: |
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          tar -czf "build/release-assets/cv610-arm-apps-rootfs-${TAG}.tar.gz" \
             build/arm \
             build/system/images/rootfs.tar \
             build/rescue-busybox/busybox
-          ASSETS=("build/release-assets/cv610-arm-apps-rootfs-${RELEASE_TAG}.tar.gz")
-          if [ "${{ steps.full-rt.outputs.built }}" = "true" ]; then
-            tar -czf "build/release-assets/cv610-rt-firmware-${RELEASE_TAG}.tar.gz" artifacts
-            ASSETS+=("build/release-assets/cv610-rt-firmware-${RELEASE_TAG}.tar.gz")
+
+      - name: Upload ARM applications and Buildroot rootfs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: cv610-arm-apps-rootfs-${{ steps.meta.outputs.release_tag }}
+          path: |
+            build/arm/
+            build/system/images/rootfs.tar
+            build/rescue-busybox/busybox
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Package full RT firmware image bundle
+        if: needs.build-rt-kernel.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/private-factory/extracted
+          gh release download \
+            --repo lava081/cv610-factory-dump \
+            --pattern '*' \
+            --dir build/private-factory \
+            --clobber
+          if [ -f build/private-factory/rootfs.tar.gz.sha256 ]; then
+            (cd build/private-factory && sha256sum -c rootfs.tar.gz.sha256)
           fi
-          (cd build/release-assets && sha256sum *.tar.gz > "SHA256SUMS-${RELEASE_TAG}.txt")
-          ASSETS+=("build/release-assets/SHA256SUMS-${RELEASE_TAG}.txt")
-          NOTES="Automated CI build for commit \`${GITHUB_SHA}\` (version \`${CAM_VERSION}\`)."
-          if [ "${{ steps.full-rt.outputs.built }}" = "true" ]; then
-            NOTES="${NOTES}"$'\n\n'"Includes full RT firmware bundle; kept as Draft to avoid exposing private factory assets publicly."
+          ROOTFS_TAR=$(find build/private-factory -maxdepth 1 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) ! -name '*.sha256' | head -n 1)
+          PROBE_JSON=$(find build/private-factory -maxdepth 1 -name '*.json' | head -n 1)
+          test -f "$ROOTFS_TAR"
+          tar -xf "$ROOTFS_TAR" -C build/private-factory/extracted
+          ACCOUNTS_DIR=$(find build/private-factory/extracted -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
+          EXTRACTED_ROOT=$(dirname "$ACCOUNTS_DIR")
+          rm -rf "$PWD/rootfs"
+          mv "$EXTRACTED_ROOT" "$PWD/rootfs"
+          PKG_ARGS=(
+            --kernel-dir build/kernel-rt-board
+            --rt-media-dir build/rt-media-output
+            --factory-root "$PWD/rootfs"
+            --factory-backup-record "$ROOTFS_TAR"
+          )
+          if [ -n "${PROBE_JSON:-}" ] && [ -f "$PROBE_JSON" ]; then
+            PKG_ARGS+=(--geometry-from "$PROBE_JSON" --ubi-device ubi0)
           fi
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+          python3 scripts/package-firmware.py "${PKG_ARGS[@]}"
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          tar -czf "build/release-assets/cv610-rt-firmware-${TAG}.tar.gz" artifacts
+
+      - name: Upload full RT firmware artifact
+        if: needs.build-rt-kernel.outputs.built == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cv610-rt-firmware-${{ steps.meta.outputs.release_tag }}
+          path: artifacts/
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Publish Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          CAM_VERSION="${{ steps.meta.outputs.cam_version }}"
+          (cd build/release-assets && sha256sum *.tar.gz > "SHA256SUMS-${TAG}.txt")
+          shopt -s nullglob
+          ASSETS=(build/release-assets/*)
+          NOTES="Automated CI build for commit \`${GITHUB_SHA}\` (firmware version \`${CAM_VERSION}\`)."
+          if [ "${{ needs.build-rt-kernel.outputs.built }}" = "true" ]; then
+            NOTES="${NOTES}"$'\n\n'"Includes full PREEMPT_RT firmware bundle; created as Draft so private factory-derived assets are not exposed publicly."
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
-            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+            gh release create "${TAG}" "${ASSETS[@]}" \
               --draft \
               --target "${GITHUB_SHA}" \
-              --title "${RELEASE_TAG}" \
+              --title "${TAG}" \
               --notes "${NOTES}"
           fi
