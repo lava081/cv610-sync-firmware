@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-apps:
@@ -18,8 +19,55 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Cache compiled ARM applications bundle
+        id: cache-bundle
+        uses: actions/cache@v6
+        with:
+          path: build/ci-bundles/arm-apps.tar.gz
+          key: built-arm-apps-v1-${{ hashFiles('Makefile', 'src/**', 'include/**', 'tests/**', 'configs/dependencies.lock.json', 'scripts/repack-board-kernel.py', 'scripts/kernel_abi.py', 'scripts/factory_preserve.py', 'scripts/fetch-deps.py') }}
+
+      - name: Check reusable artifact from cache or prior matching run
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_HIT: ${{ steps.cache-bundle.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "${CACHE_HIT:-}" = "true" ] && [ -s "build/ci-bundles/arm-apps.tar.gz" ]; then
+            echo "Cache hit for build/ci-bundles/arm-apps.tar.gz; skipping rebuild."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          INPUT_PATHS=("Makefile" "src" "include" "tests" "configs/dependencies.lock.json" "scripts/repack-board-kernel.py" "scripts/kernel_abi.py" "scripts/factory_preserve.py" "scripts/fetch-deps.py")
+          RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=15" --jq '.workflow_runs[] | select(.id != '"${GITHUB_RUN_ID}"' and .head_sha != null) | "\(.id) \(.head_sha)"' || true)
+          while read -r old_id old_sha; do
+            [ -n "${old_id:-}" ] || continue
+            if ! git cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
+              continue
+            fi
+            if ! git diff --quiet "${old_sha}" HEAD -- "${INPUT_PATHS[@]}"; then
+              continue
+            fi
+            HAS_ART=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${old_id}/artifacts" --jq '.artifacts[] | select(.name == "ci-arm-apps" and .expired == false) | .id' | head -n 1 || true)
+            if [ -n "${HAS_ART:-}" ]; then
+              echo "Found matching unchanged inputs in run ${old_id} (commit ${old_sha::7}); reusing ci-arm-apps..."
+              mkdir -p "$(dirname "build/ci-bundles/arm-apps.tar.gz")"
+              if gh run download "${old_id}" -n "ci-arm-apps" -D "$(dirname "build/ci-bundles/arm-apps.tar.gz")" && [ -s "build/ci-bundles/arm-apps.tar.gz" ] && tar -tzf "build/ci-bundles/arm-apps.tar.gz" >/dev/null 2>&1; then
+                echo "Successfully reused build/ci-bundles/arm-apps.tar.gz from run ${old_id}."
+                echo "ready=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              rm -f "build/ci-bundles/arm-apps.tar.gz"
+            fi
+          done <<< "$RUN_IDS"
+          echo "No reusable bundle found; will build from source."
+          echo "ready=false" >> "$GITHUB_OUTPUT"
 
       - name: Install build dependencies
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -27,6 +75,7 @@ jobs:
             python3 curl git ca-certificates xz-utils bzip2
 
       - name: Cache HiSilicon musl toolchain
+        if: steps.reuse.outputs.ready != 'true'
         id: cache-toolchain
         uses: actions/cache@v6
         with:
@@ -34,7 +83,7 @@ jobs:
           key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
 
       - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        if: steps.reuse.outputs.ready != 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
@@ -62,15 +111,37 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
+      - name: Cache pinned MPP SDK and Buildroot archive
+        if: steps.reuse.outputs.ready != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            third_party/mpp-sdk
+            third_party/buildroot-2025.02.9.tar.xz
+          key: pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+
       - name: Fetch pinned MPP SDK
+        if: steps.reuse.outputs.ready != 'true'
         run: |
+          set -euo pipefail
+          git config --global http.version HTTP/1.1
+          for attempt in 1 2 3 4; do
+            if python3 scripts/fetch-deps.py; then
+              exit 0
+            fi
+            echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
+            rm -rf third_party/mpp-sdk
+            sleep $((attempt * 5))
+          done
           python3 scripts/fetch-deps.py
 
       - name: Build host and ARM applications
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           make host arm build/host/test_watchdog_handoff
 
       - name: Run unit tests
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           build/host/test_core
           build/host/test_frame_sync
@@ -83,6 +154,7 @@ jobs:
           python3 tests/test_factory_preserve.py
 
       - name: Pack ARM applications bundle
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
           tar -czf build/ci-bundles/arm-apps.tar.gz build/arm
@@ -104,13 +176,61 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Cache compiled Buildroot rootfs bundle
+        id: cache-bundle
+        uses: actions/cache@v6
+        with:
+          path: build/ci-bundles/rootfs-system.tar.gz
+          key: built-rootfs-v1-${{ hashFiles('configs/cv610_defconfig', 'configs/busybox.fragment', 'configs/rescue_busybox.fragment', 'configs/dependencies.lock.json', 'scripts/build-system.sh', 'scripts/build-rescue-busybox.sh', 'scripts/fetch-deps.py') }}
+
+      - name: Check reusable artifact from cache or prior matching run
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_HIT: ${{ steps.cache-bundle.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "${CACHE_HIT:-}" = "true" ] && [ -s "build/ci-bundles/rootfs-system.tar.gz" ]; then
+            echo "Cache hit for build/ci-bundles/rootfs-system.tar.gz; skipping rebuild."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          INPUT_PATHS=("configs/cv610_defconfig" "configs/busybox.fragment" "configs/rescue_busybox.fragment" "configs/dependencies.lock.json" "scripts/build-system.sh" "scripts/build-rescue-busybox.sh" "scripts/fetch-deps.py")
+          RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=15" --jq '.workflow_runs[] | select(.id != '"${GITHUB_RUN_ID}"' and .head_sha != null) | "\(.id) \(.head_sha)"' || true)
+          while read -r old_id old_sha; do
+            [ -n "${old_id:-}" ] || continue
+            if ! git cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
+              continue
+            fi
+            if ! git diff --quiet "${old_sha}" HEAD -- "${INPUT_PATHS[@]}"; then
+              continue
+            fi
+            HAS_ART=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${old_id}/artifacts" --jq '.artifacts[] | select(.name == "ci-rootfs" and .expired == false) | .id' | head -n 1 || true)
+            if [ -n "${HAS_ART:-}" ]; then
+              echo "Found matching unchanged inputs in run ${old_id} (commit ${old_sha::7}); reusing ci-rootfs..."
+              mkdir -p "$(dirname "build/ci-bundles/rootfs-system.tar.gz")"
+              if gh run download "${old_id}" -n "ci-rootfs" -D "$(dirname "build/ci-bundles/rootfs-system.tar.gz")" && [ -s "build/ci-bundles/rootfs-system.tar.gz" ] && tar -tzf "build/ci-bundles/rootfs-system.tar.gz" >/dev/null 2>&1; then
+                echo "Successfully reused build/ci-bundles/rootfs-system.tar.gz from run ${old_id}."
+                echo "ready=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              rm -f "build/ci-bundles/rootfs-system.tar.gz"
+            fi
+          done <<< "$RUN_IDS"
+          echo "No reusable bundle found; will build from source."
+          echo "ready=false" >> "$GITHUB_OUTPUT"
 
       - name: Free runner disk space
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
       - name: Install Buildroot dependencies
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -119,6 +239,7 @@ jobs:
             wget curl git ca-certificates xz-utils bzip2 gawk
 
       - name: Cache HiSilicon musl toolchain
+        if: steps.reuse.outputs.ready != 'true'
         id: cache-toolchain
         uses: actions/cache@v6
         with:
@@ -126,7 +247,7 @@ jobs:
           key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
 
       - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        if: steps.reuse.outputs.ready != 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
@@ -154,11 +275,32 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
+      - name: Cache pinned MPP SDK and Buildroot archive
+        if: steps.reuse.outputs.ready != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            third_party/mpp-sdk
+            third_party/buildroot-2025.02.9.tar.xz
+          key: pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+
       - name: Fetch pinned Buildroot archive
+        if: steps.reuse.outputs.ready != 'true'
         run: |
+          set -euo pipefail
+          git config --global http.version HTTP/1.1
+          for attempt in 1 2 3 4; do
+            if python3 scripts/fetch-deps.py; then
+              exit 0
+            fi
+            echo "Dependency fetch attempt ${attempt} failed; cleaning and retrying..."
+            rm -rf third_party/mpp-sdk
+            sleep $((attempt * 5))
+          done
           python3 scripts/fetch-deps.py
 
       - name: Cache Buildroot downloads
+        if: steps.reuse.outputs.ready != 'true'
         uses: actions/cache@v6
         with:
           path: third_party/buildroot-2025.02.9/dl
@@ -167,18 +309,22 @@ jobs:
             buildroot-dl-
 
       - name: Build Buildroot rootfs
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           JOBS=$(nproc) bash scripts/build-system.sh
 
       - name: Generate Buildroot legal-info
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           JOBS=$(nproc) bash scripts/build-system.sh legal-info
 
       - name: Build static rescue BusyBox
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
 
       - name: Pack Buildroot rootfs and legal-info bundle
+        if: steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
           tar -czf build/ci-bundles/rootfs-system.tar.gz \
@@ -205,30 +351,82 @@ jobs:
       built: ${{ steps.check-secret.outputs.enabled }}
 
     steps:
-      - name: Check FACTORY_ASSETS_TOKEN configuration
+      - name: Check FACTORY_ASSETS_TOKEN and resolve factory asset fingerprint
         id: check-secret
         env:
           FACTORY_ASSETS_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
         run: |
+          set -euo pipefail
           if [ -z "${FACTORY_ASSETS_TOKEN:-}" ]; then
             echo "FACTORY_ASSETS_TOKEN secret is not configured; skipping private RT kernel job."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          F_HASH=$(GH_TOKEN="$FACTORY_ASSETS_TOKEN" gh api repos/lava081/cv610-factory-dump/releases/latest \
+            | python3 -c "import hashlib,json,sys; r=json.load(sys.stdin); items=[(a['name'],a['size'],a.get('digest') or a.get('updated_at')) for a in sorted(r.get('assets',[]),key=lambda x:x['name'])]; print(hashlib.sha256(json.dumps([r.get('tag_name'),items]).encode()).hexdigest()[:16])")
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "factory_hash=${F_HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.check-secret.outputs.enabled == 'true'
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Cache compiled PREEMPT_RT kernel and media modules bundle
+        if: steps.check-secret.outputs.enabled == 'true'
+        id: cache-bundle
+        uses: actions/cache@v6
+        with:
+          path: build/ci-bundles/rt-kernel.tar.gz
+          key: built-rt-kernel-v1-${{ steps.check-secret.outputs.factory_hash }}-${{ hashFiles('configs/dependencies.lock.json', 'configs/kernel-rt.fragment', 'configs/rescue_busybox.fragment', 'board/hi3516cv610/kernel.its', 'board/hi3516cv610/rescue/**', 'board/hi3516cv610/patches/**', 'tools/rescue-watchdog.c', 'include/watchdog_abi.h', 'scripts/build-rescue-busybox.sh', 'scripts/build-early-initramfs.py', 'scripts/verify-early-initramfs.py', 'scripts/build-kernel.sh', 'scripts/kernel_abi.py', 'scripts/build-rt-media.sh', 'scripts/export-rt-media.py', 'scripts/rt_variant.py', 'scripts/repack-board-kernel.py', 'scripts/fetch-deps.py') }}
+
+      - name: Check reusable artifact from cache or prior matching run
+        if: steps.check-secret.outputs.enabled == 'true'
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_HIT: ${{ steps.cache-bundle.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "${CACHE_HIT:-}" = "true" ] && [ -s "build/ci-bundles/rt-kernel.tar.gz" ]; then
+            echo "Cache hit for build/ci-bundles/rt-kernel.tar.gz; skipping rebuild."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          INPUT_PATHS=("configs/dependencies.lock.json" "configs/kernel-rt.fragment" "configs/rescue_busybox.fragment" "board/hi3516cv610/kernel.its" "board/hi3516cv610/rescue" "board/hi3516cv610/patches" "tools/rescue-watchdog.c" "include/watchdog_abi.h" "scripts/build-rescue-busybox.sh" "scripts/build-early-initramfs.py" "scripts/verify-early-initramfs.py" "scripts/build-kernel.sh" "scripts/kernel_abi.py" "scripts/build-rt-media.sh" "scripts/export-rt-media.py" "scripts/rt_variant.py" "scripts/repack-board-kernel.py" "scripts/fetch-deps.py")
+          RUN_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=15" --jq '.workflow_runs[] | select(.id != '"${GITHUB_RUN_ID}"' and .head_sha != null) | "\(.id) \(.head_sha)"' || true)
+          while read -r old_id old_sha; do
+            [ -n "${old_id:-}" ] || continue
+            if ! git cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
+              continue
+            fi
+            if ! git diff --quiet "${old_sha}" HEAD -- "${INPUT_PATHS[@]}"; then
+              continue
+            fi
+            HAS_ART=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${old_id}/artifacts" --jq '.artifacts[] | select(.name == "ci-rt-kernel" and .expired == false) | .id' | head -n 1 || true)
+            if [ -n "${HAS_ART:-}" ]; then
+              echo "Found matching unchanged inputs in run ${old_id} (commit ${old_sha::7}); reusing ci-rt-kernel..."
+              mkdir -p "$(dirname "build/ci-bundles/rt-kernel.tar.gz")"
+              if gh run download "${old_id}" -n "ci-rt-kernel" -D "$(dirname "build/ci-bundles/rt-kernel.tar.gz")" && [ -s "build/ci-bundles/rt-kernel.tar.gz" ] && tar -tzf "build/ci-bundles/rt-kernel.tar.gz" >/dev/null 2>&1; then
+                echo "Successfully reused build/ci-bundles/rt-kernel.tar.gz from run ${old_id}."
+                echo "ready=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              rm -f "build/ci-bundles/rt-kernel.tar.gz"
+            fi
+          done <<< "$RUN_IDS"
+          echo "No reusable bundle found; will build from source."
+          echo "ready=false" >> "$GITHUB_OUTPUT"
 
       - name: Free runner disk space
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
       - name: Install kernel build dependencies
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -238,7 +436,7 @@ jobs:
             ca-certificates xz-utils bzip2 gawk
 
       - name: Cache HiSilicon musl toolchain
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         id: cache-toolchain
         uses: actions/cache@v6
         with:
@@ -246,7 +444,7 @@ jobs:
           key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
 
       - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
-        if: steps.check-secret.outputs.enabled == 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
@@ -274,13 +472,33 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
+      - name: Cache pinned MPP SDK, Buildroot archive and Linux kernel
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            third_party/mpp-sdk
+            third_party/linux-cv610
+            third_party/buildroot-2025.02.9.tar.xz
+          key: pinned-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
+
       - name: Fetch pinned Linux kernel source
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
+          set -euo pipefail
+          git config --global http.version HTTP/1.1
+          for attempt in 1 2 3 4; do
+            if python3 scripts/fetch-deps.py --kernel; then
+              exit 0
+            fi
+            echo "Dependency fetch attempt ${attempt} failed; cleaning incomplete checkouts and retrying..."
+            rm -rf third_party/mpp-sdk third_party/linux-cv610
+            sleep $((attempt * 5))
+          done
           python3 scripts/fetch-deps.py --kernel
 
       - name: Restore Buildroot downloads cache for BusyBox source
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         uses: actions/cache/restore@v6
         with:
           path: third_party/buildroot-2025.02.9/dl
@@ -289,7 +507,7 @@ jobs:
             buildroot-dl-
 
       - name: Download private factory dump assets
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         id: factory
         env:
           GH_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
@@ -315,7 +533,7 @@ jobs:
           echo "accounts_dir=$ACCOUNTS_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Build rescue BusyBox and authenticated early initramfs
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           set -euo pipefail
           BB_TAR="third_party/buildroot-2025.02.9/dl/busybox/busybox-1.37.0.tar.bz2"
@@ -328,17 +546,26 @@ jobs:
           python3 scripts/build-early-initramfs.py --accounts-dir "${{ steps.factory.outputs.accounts_dir }}"
 
       - name: Build PREEMPT_RT kernel
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "${{ steps.factory.outputs.dtb_file }}"
 
       - name: Build RT media modules
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if JOBS=$(nproc) bash scripts/build-rt-media.sh; then
+              exit 0
+            fi
+            echo "build-rt-media attempt ${attempt} failed; cleaning openhisilicon checkout and retrying..."
+            rm -rf build/rt-media/openhisilicon
+            sleep $((attempt * 5))
+          done
           JOBS=$(nproc) bash scripts/build-rt-media.sh
 
       - name: Repack board FIT kernel with RT drivers
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           python3 scripts/repack-board-kernel.py \
             --board-dtb "${{ steps.factory.outputs.dtb_file }}" \
@@ -346,7 +573,7 @@ jobs:
             --output-dir build/kernel-rt-board
 
       - name: Pack RT kernel and media modules bundle
-        if: steps.check-secret.outputs.enabled == 'true'
+        if: steps.check-secret.outputs.enabled == 'true' && steps.reuse.outputs.ready != 'true'
         run: |
           mkdir -p build/ci-bundles
           tar -czf build/ci-bundles/rt-kernel.tar.gz \
@@ -387,6 +614,7 @@ jobs:
             xz-utils bzip2
 
       - name: Cache HiSilicon musl toolchain
+        if: always()
         id: cache-toolchain
         uses: actions/cache@v6
         with:
@@ -394,7 +622,7 @@ jobs:
           key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
 
       - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        if: always() && steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
@@ -422,12 +650,34 @@ jobs:
           fi
           "$TC_BIN/arm-linux-musleabi-gcc" --version
 
+      - name: Restore cached pinned MPP SDK, Buildroot archive and Linux kernel
+        if: needs.build-rt-kernel.outputs.built == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            third_party/mpp-sdk
+            third_party/linux-cv610
+            third_party/buildroot-2025.02.9.tar.xz
+          key: pinned-sdk-kernel-br-${{ hashFiles('configs/dependencies.lock.json') }}
+          restore-keys: |
+            pinned-sdk-br-${{ hashFiles('configs/dependencies.lock.json') }}
+
       - name: Fetch pinned sources for legal-info
         if: needs.build-rt-kernel.outputs.built == 'true'
         run: |
+          set -euo pipefail
+          git config --global http.version HTTP/1.1
+          for attempt in 1 2 3 4; do
+            if python3 scripts/fetch-deps.py --kernel; then
+              exit 0
+            fi
+            echo "Dependency fetch attempt ${attempt} failed; cleaning incomplete checkouts and retrying..."
+            rm -rf third_party/mpp-sdk third_party/linux-cv610
+            sleep $((attempt * 5))
+          done
           python3 scripts/fetch-deps.py --kernel
 
-      - name: Download ARM apps and Buildroot rootfs bundles
+      - name: Download upstream build bundles
         uses: actions/download-artifact@v8
         with:
           pattern: ci-*
