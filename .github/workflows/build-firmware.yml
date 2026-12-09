@@ -6,6 +6,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-firmware:
     runs-on: ubuntu-24.04
@@ -158,3 +161,42 @@ jobs:
           name: cv610-rt-firmware-${{ github.sha }}
           path: artifacts/
           if-no-files-found: error
+
+      - name: Publish Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CAM_VERSION=$(python3 - << 'PY'
+          import pathlib, re
+          m = re.search(r'^#define CAM_VERSION "([^"]+)"$', pathlib.Path("include/camera.h").read_text(), re.M)
+          print(m.group(1))
+          PY
+          )
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RELEASE_TAG="${CAM_VERSION}-${SHORT_SHA}"
+          mkdir -p build/release-assets
+          tar -czf "build/release-assets/cv610-arm-apps-rootfs-${RELEASE_TAG}.tar.gz" \
+            build/arm \
+            build/system/images/rootfs.tar \
+            build/rescue-busybox/busybox
+          ASSETS=("build/release-assets/cv610-arm-apps-rootfs-${RELEASE_TAG}.tar.gz")
+          if [ "${{ steps.full-rt.outputs.built }}" = "true" ]; then
+            tar -czf "build/release-assets/cv610-rt-firmware-${RELEASE_TAG}.tar.gz" artifacts
+            ASSETS+=("build/release-assets/cv610-rt-firmware-${RELEASE_TAG}.tar.gz")
+          fi
+          (cd build/release-assets && sha256sum *.tar.gz > "SHA256SUMS-${RELEASE_TAG}.txt")
+          ASSETS+=("build/release-assets/SHA256SUMS-${RELEASE_TAG}.txt")
+          NOTES="Automated CI build for commit \`${GITHUB_SHA}\` (version \`${CAM_VERSION}\`)."
+          if [ "${{ steps.full-rt.outputs.built }}" = "true" ]; then
+            NOTES="${NOTES}"$'\n\n'"Includes full RT firmware bundle; kept as Draft to avoid exposing private factory assets publicly."
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --draft \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TAG}" \
+              --notes "${NOTES}"
+          fi
