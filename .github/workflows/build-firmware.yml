@@ -83,8 +83,7 @@ jobs:
 
       - name: Build host and ARM applications
         run: |
-          make host
-          make arm
+          make host arm build/host/test_watchdog_handoff
           build/host/test_core
           build/host/test_frame_sync
           build/host/test_capture_config
