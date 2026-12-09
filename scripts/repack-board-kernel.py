@@ -109,7 +109,9 @@ def validate_rt_drivers(source, identity, drivers):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--factory-fit', type=Path, required=True)
+    src_group = p.add_mutually_exclusive_group(required=True)
+    src_group.add_argument('--factory-fit', type=Path)
+    src_group.add_argument('--board-dtb', type=Path)
     p.add_argument('--kernel-dir', type=Path, default=Path('build/kernel-rt-built'))
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--rt-drivers', type=Path, required=True, help='Matching RT driver artifact root, including identity and staging')
@@ -118,9 +120,11 @@ def main():
     output = args.output_dir.resolve()
     if source == output:
         p.error('Use a separate output directory to preserve the original kernel build')
-    factory = args.factory_fit.resolve()
+    factory = args.factory_fit.resolve() if args.factory_fit else None
+    board_dtb = args.board_dtb.resolve() if args.board_dtb else None
     fit = source / 'uImage'
-    fit_layout(factory)
+    if factory is not None:
+        fit_layout(factory)
     fit_layout(fit)
     identity = kernel_image_identity(fit)
     if not (source / 'initramfs-identity.json').is_file() or not (source / 'initramfs.cpio').is_file():
@@ -130,7 +134,10 @@ def main():
         work = Path(scratch)
         dtb = work / 'board.dtb'
         zimage = work / 'zImage'
-        run('dumpimage', '-T', 'flat_dt', '-p', '0', '-o', dtb, factory)
+        if board_dtb is not None:
+            shutil.copy2(board_dtb, dtb)
+        else:
+            run('dumpimage', '-T', 'flat_dt', '-p', '0', '-o', dtb, factory)
         run('dumpimage', '-T', 'flat_dt', '-p', '1', '-o', zimage, fit)
         if 'hisilicon,hi3516cv610' not in prop(dtb, '/', 'compatible').split():
             p.error('Factory DTB does not identify Hi3516CV610')
@@ -163,13 +170,16 @@ def main():
         (output / 'kernel-release').write_text(built['kernel_release'] + '\n')
         (output / 'module-vermagic').write_text(built['module_vermagic'] + '\n')
         (output / 'kernel-identity.json').write_text(json.dumps(built, indent=2) + '\n')
-        receipt = {'source_kernel_fit_sha256': sha(fit), 'factory_fit_sha256': sha(factory),
+        receipt = {'source_kernel_fit_sha256': sha(fit),
                    'dtb_sha256': sha(dtb), 'kernel_config_sha256': sha(source / '.config'),
                    'kernel_patches_receipt_sha256': sha(source / 'kernel-patches.SHA256SUMS'),
                    'kernel_base_commit': (source / 'kernel-base-commit').read_text().strip(),
-                   'dtb_source': 'private_factory_fit', 'kernel_identity': built,
+                   'dtb_source': 'private_board_dtb' if board_dtb is not None else 'private_factory_fit',
+                   'kernel_identity': built,
                    'appended_dtb': appended, 'flash_written': False,
-                   'reproduction': 'Run this entry with the recorded factory FIT and matching kernel build.'}
+                   'reproduction': 'Run this entry with the recorded board DTB or factory FIT and matching kernel build.'}
+        if factory is not None:
+            receipt['factory_fit_sha256'] = sha(factory)
         receipt['rt_driver_validation'] = driver_proof
         (output / 'board-fit-identity.json').write_text(json.dumps(receipt, indent=2) + '\n')
         # Verify the packed payload, rather than only the input files.
