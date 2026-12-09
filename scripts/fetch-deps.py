@@ -38,8 +38,8 @@ def main():
         target = dest / item['directory']
         if not target.exists():
             with tarfile.open(path) as archive:
-                # Python's data filter rejects absolute paths and escaping links.
-                archive.extractall(dest, filter='data')
+                # Use tar filter to block path traversal while permitting target rootfs skeleton symlinks.
+                archive.extractall(dest, filter='tar')
     print('Pinned SDK and Buildroot inputs verified')
 
 
