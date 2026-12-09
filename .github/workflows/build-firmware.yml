@@ -1,0 +1,161 @@
+name: Build CV610 Firmware
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex cpio device-tree-compiler \
+            u-boot-tools mtd-utils qemu-user rsync unzip file patch perl \
+            python3 libssl-dev libelf-dev libncurses-dev wget curl git \
+            ca-certificates xz-utils bzip2 gawk
+
+      - name: Cache HiSilicon musl toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: gcc-20250305-arm-v01c02-linux-musleabi
+          key: hisilicon-arm-v01c02-musleabi-26.06.1-v1
+
+      - name: Fetch official HiSilicon arm-v01c02-linux-musleabi toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          POINTER=$(curl -sSL "https://gitcode.com/api/v5/repos/HiSpark/Hi3516CV610/raw/prebuilts/gcc-10.3-arm-musl-x86-linux-26.06.1-codesize.tgz?ref=main")
+          OID=$(echo "$POINTER" | grep -oE 'oid sha256:[a-f0-9]+' | cut -d: -f2)
+          SIZE=$(echo "$POINTER" | grep -oE 'size [0-9]+' | awk '{print $2}')
+          DL_URL=$(curl -sS -X POST 'https://gitcode.com/HiSpark/Hi3516CV610.git/info/lfs/objects/batch' \
+            -H 'Content-Type: application/vnd.git-lfs+json' \
+            -H 'Accept: application/vnd.git-lfs+json' \
+            -d "{\"operation\":\"download\",\"objects\":[{\"oid\":\"$OID\",\"size\":$SIZE}]}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['objects'][0]['actions']['download']['href'])")
+          curl -fSL -o /tmp/gcc-toolchain.tgz "$DL_URL"
+          echo "${OID}  /tmp/gcc-toolchain.tgz" | sha256sum -c -
+          mkdir -p /tmp/tc-unpack gcc-20250305-arm-v01c02-linux-musleabi
+          tar -xzf /tmp/gcc-toolchain.tgz -C /tmp/tc-unpack
+          TC_GCC=$(find /tmp/tc-unpack -type f -name '*-musleabi-gcc' | head -n 1)
+          TC_ROOT=$(dirname "$(dirname "$TC_GCC")")
+          mv "$TC_ROOT" gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc
+          rm -rf /tmp/gcc-toolchain.tgz /tmp/tc-unpack
+          TC_BIN="$PWD/gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin"
+          if [ ! -e "$TC_BIN/arm-linux-musleabi-gcc" ]; then
+            for tool in "$TC_BIN"/arm-v01c02-linux-musleabi-*; do
+              base=$(basename "$tool")
+              ln -sf "$base" "$TC_BIN/${base/arm-v01c02-linux-musleabi-/arm-linux-musleabi-}"
+            done
+          fi
+          "$TC_BIN/arm-linux-musleabi-gcc" --version
+
+      - name: Verify toolchain
+        run: |
+          ./gcc-20250305-arm-v01c02-linux-musleabi/arm-v01c02-linux-musleabi-gcc/bin/arm-linux-musleabi-gcc --version
+
+      - name: Cache Buildroot downloads
+        uses: actions/cache@v4
+        with:
+          path: third_party/buildroot-2025.02.9/dl
+          key: buildroot-dl-${{ hashFiles('configs/cv610_defconfig', 'configs/dependencies.lock.json') }}
+          restore-keys: |
+            buildroot-dl-
+
+      - name: Fetch pinned public dependencies
+        run: |
+          python3 scripts/fetch-deps.py --kernel
+
+      - name: Build host and ARM applications
+        run: |
+          make host
+          make arm
+          build/host/test_core
+          build/host/test_frame_sync
+          build/host/test_capture_config
+          build/host/test_gpio_reference
+          build/host/test_clock_check
+          build/host/test_flight_recorder
+          build/host/test_watchdog_handoff
+          python3 -m unittest tests/test_kernel_board.py
+
+      - name: Build Buildroot rootfs and rescue BusyBox
+        run: |
+          JOBS=$(nproc) bash scripts/build-system.sh
+          JOBS=$(nproc) bash scripts/build-rescue-busybox.sh
+
+      - name: Build full RT kernel, media modules and firmware package
+        id: full-rt
+        env:
+          FACTORY_ASSETS_TOKEN: ${{ secrets.FACTORY_ASSETS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FACTORY_ASSETS_TOKEN:-}" ]; then
+            echo "FACTORY_ASSETS_TOKEN secret is not configured; skipping private RT kernel and firmware packaging stage."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p build/private-factory/rootfs
+          GH_TOKEN="$FACTORY_ASSETS_TOKEN" gh release download \
+            --repo lava081/cv610-factory-dump \
+            --dir build/private-factory \
+            --clobber
+          DTB_FILE=$(find build/private-factory -maxdepth 2 -name '*.dtb' | head -n 1)
+          ROOTFS_TAR=$(find build/private-factory -maxdepth 2 \( -name '*rootfs*.tar*' -o -name 'backup.tar*' \) | head -n 1)
+          PROBE_JSON=$(find build/private-factory -maxdepth 2 -name '*.json' | head -n 1)
+          test -f "$DTB_FILE"
+          test -f "$ROOTFS_TAR"
+          tar -xf "$ROOTFS_TAR" -C build/private-factory/rootfs
+          ACCOUNTS_DIR=$(find build/private-factory/rootfs -maxdepth 3 -type f -name passwd -printf '%h\n' | head -n 1)
+          FACTORY_ROOT=$(dirname "$ACCOUNTS_DIR")
+          python3 scripts/build-early-initramfs.py --accounts-dir "$ACCOUNTS_DIR"
+          JOBS=$(nproc) bash scripts/build-kernel.sh --board-dtb "$DTB_FILE"
+          JOBS=$(nproc) bash scripts/build-rt-media.sh
+          python3 scripts/repack-board-kernel.py \
+            --board-dtb "$DTB_FILE" \
+            --rt-drivers build/rt-media-output \
+            --output-dir build/kernel-rt-board
+          PKG_ARGS=(
+            --kernel-dir build/kernel-rt-board
+            --rt-media-dir build/rt-media-output
+            --factory-root "$FACTORY_ROOT"
+            --factory-backup-record "$ROOTFS_TAR"
+          )
+          if [ -n "${PROBE_JSON:-}" ] && [ -f "$PROBE_JSON" ]; then
+            PKG_ARGS+=(--geometry-from "$PROBE_JSON" --ubi-device ubi0)
+          fi
+          python3 scripts/package-firmware.py "${PKG_ARGS[@]}"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload ARM applications and Buildroot rootfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv610-arm-apps-rootfs-${{ github.sha }}
+          path: |
+            build/arm/
+            build/system/images/rootfs.tar
+            build/rescue-busybox/busybox
+          if-no-files-found: error
+
+      - name: Upload full RT firmware artifacts
+        if: steps.full-rt.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv610-rt-firmware-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
