@@ -8,10 +8,12 @@ defaults=${2:-/etc/camera}
 runtime=${3:-/run/camera}
 case "$data:$defaults:$runtime" in /*:/*:/*) ;; *) echo 'E_CONFIG_STORAGE: absolute paths required' >&2; exit 1;; esac
 mkdir -p "$runtime"
-mkdir -p "$data" 2>/dev/null || {
-    echo 'E_CONFIG_STORAGE: /data mountpoint unavailable' >&2
-    exit 1
-}
+if [ ! -d "$data" ]; then
+    mkdir -p "$data" 2>/dev/null || {
+        echo 'E_CONFIG_STORAGE: /data mountpoint unavailable' >&2
+        exit 1
+    }
+fi
 resolved=$(readlink -f "$data/config" 2>/dev/null || readlink -f "$data")
 # Find the longest matching mountpoint: /data may belong to the writable root
 # UBIFS itself, to a separately mounted volume, or to an ancestor mount.
@@ -56,7 +58,7 @@ if [ "$writable" = 0 ]; then
     done
     kind=tmpfs
 fi
-mkdir -p "$data/config" "$data/version" "$data/calibration"
+mkdir -p "$data/config" "$data/version" "$data/calibration" "$data/diagnostics" "$data/factory/etc/ws73" "$data/factory/etc/wireless"
 for name in camera.conf deploy.json diagnostics.conf; do
     destination="$data/config/$name"
     # Keep existing files and even broken symlinks for deliberate repair;

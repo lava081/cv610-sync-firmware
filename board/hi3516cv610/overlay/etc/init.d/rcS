@@ -13,6 +13,14 @@ mkdir -p /run/camera /tmp/log /tmp/empty
 # the writable root filesystem; never hide persistent UBIFS behind tmpfs.
 # No automatic UBI attach, format or partition-number selection.
 mount -a
+if ! awk '$2=="/data"{found=1} END{exit !found}' /proc/mounts && [ -d /sys/class/ubi/ubi0 ]; then
+    for v in /sys/class/ubi/ubi0_*; do
+        if [ -r "$v/name" ] && [ "$(cat "$v/name")" = data ]; then
+            mount -t ubifs -o rw,noatime ubi0:data /data || echo 'E_DATA_MOUNT: ubi0:data mount failed'
+            break
+        fi
+    done
+fi
 camera-config-init || echo 'E_CONFIG_STORAGE: configuration initialization failed; maintenance network remains available'
 camera_ctl -c /data/config/camera.conf apply-deploy /data/config/deploy.json ||
     echo 'W_DEPLOY_CONFIG: keeping the last valid application configuration'

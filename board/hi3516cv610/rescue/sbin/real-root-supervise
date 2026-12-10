@@ -7,7 +7,16 @@ while [ ! -e /dev/ubi0_0 ]; do
     echo 'RESCUE: waiting for existing UBI volume; authenticated Telnet is on 2323'
     sleep 5
 done
-if ! mount -t ubifs -o rw ubi0:ubifs /newroot; then
+root_vol=
+root_opts=ro
+for v in /sys/class/ubi/ubi0_*; do
+    [ -r "$v/name" ] || continue
+    case "$(cat "$v/name")" in
+        rootfs) root_vol=ubi0:rootfs; root_opts=ro; break;;
+        ubifs)  root_vol=ubi0:ubifs;  root_opts=rw;;
+    esac
+done
+if [ -z "$root_vol" ] || ! mount -t ubifs -o "$root_opts" "$root_vol" /newroot; then
     echo 'RESCUE: UBIFS mount failed; root remains available on 2323'
     while :; do sleep 60; done
 fi

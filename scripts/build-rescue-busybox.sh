@@ -36,7 +36,7 @@ if "${cross}readelf" -l "$project_dir/build/rescue-busybox/busybox" | grep -q IN
     exit 1
 fi
 qemu-arm "$project_dir/build/rescue-busybox/busybox" --list > "$project_dir/build/rescue-busybox/applets.txt"
-for applet in init telnetd login sh sha256sum mount umount pivot_root switch_root base64 chroot; do
+for applet in init telnetd login sh sha256sum mount umount pivot_root switch_root base64 chroot ubimkvol ubirmvol ubirsvol ubirename ubiupdatevol; do
     grep -qx "$applet" "$project_dir/build/rescue-busybox/applets.txt" || { echo "missing rescue applet: $applet" >&2; exit 1; }
 done
 python3 - "$project_dir" <<'PY'
