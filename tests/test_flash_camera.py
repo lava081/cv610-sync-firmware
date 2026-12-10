@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,31 @@ class Guards(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_pure_python_apply_deploy_matches_canonical_camera_conf(self):
+        conf = self.directory / 'camera.conf'
+        deploy = self.directory / 'deploy.json'
+        template = (flash.ROOT / 'board/hi3516cv610/overlay/etc/camera/camera.conf').read_text()
+        template = re.sub(r'^width=.*$', 'width=1280', template, flags=re.M)
+        template = re.sub(r'^height=.*$', 'height=720', template, flags=re.M)
+        template = re.sub(r'^fps=.*$', 'fps=30', template, flags=re.M)
+        template = re.sub(r'^device_id=.*$', 'device_id=cv610-aabbccddeeff', template, flags=re.M)
+        conf.write_text(template)
+        data = json.loads((flash.ROOT / 'deploy.json').read_text())
+        data['network']['ip'] = '192.168.50.23'
+        deploy.write_text(json.dumps(data))
+        flash.apply_deploy_to_config(conf, deploy)
+        rendered = conf.read_text()
+        self.assertIn('ip=192.168.50.23\n', rendered)
+        self.assertIn('device_id=cv610-aabbccddeeff\n', rendered)
+        self.assertIn('frame_sync=software\n', rendered)
+        self.assertIn('ae_auto=0\n', rendered)
+        ctl = flash.ROOT / 'build/host/camera_ctl'
+        if ctl.is_file():
+            ref = self.directory / 'ref.conf'
+            ref.write_text(template)
+            subprocess.run([str(ctl), '-c', str(ref), 'apply-deploy', str(deploy)], check=True, capture_output=True)
+            self.assertEqual(rendered, ref.read_text())
 
     def test_repeated_phase_invalidates_dependents_even_on_failure(self):
         self.installer.state['phases'] = {p: {'status': 'verified'} for p in flash.PHASES}

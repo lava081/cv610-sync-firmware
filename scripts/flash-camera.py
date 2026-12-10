@@ -76,6 +76,193 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
+_EXPOSURE_LEVELS_US = (0, 1000, 3000, 10000, 20000, 30000)
+_CAM_CONFIG_DEFAULTS = (
+    ('device_id', 'cv610-camera'), ('sensor', 'sc4336p'), ('codec', 'h264'),
+    ('interface', 'eth0'), ('ip', '192.168.1.168'), ('netmask', '255.255.255.0'), ('gateway', '192.168.1.1'),
+    ('width', 1920), ('height', 1080), ('fps', 30), ('bitrate_kbps', 6000), ('gop', 30), ('rtsp_port', 554), ('ptp_domain', 0),
+    ('freeze_timeout_ms', 5000), ('watchdog', 2), ('mirror', 0), ('flip', 0),
+    ('ptp_mode', 'software'), ('rc_mode', 'cbr'),
+    ('ae_auto', 0), ('exposure_us', 10000), ('exposure_level', 3), ('gain_auto', 1),
+    ('gain_max_q10', 16384), ('digital_gain_max_q10', 1024), ('isp_gain_max_q10', 2048), ('gain_q10', 1024),
+    ('awb_auto', 1), ('wb_r', 256), ('wb_g', 256), ('wb_b', 256),
+    ('drc', 1), ('denoise', 1), ('sharpen', 1), ('dehaze', 0), ('brightness', 50), ('contrast', 50), ('saturation', 50),
+    ('low_delay', 1), ('profile', 0), ('jpeg_quality', 80), ('capture_pts_assumed', 1),
+    ('wdr', 0), ('gamma', 1), ('shading', 1), ('defect_pixel', 1), ('ldci', 1),
+    ('frame_sync', 'off'), ('external_edge', 'rising'), ('frame_phase_us', 0), ('frame_tolerance_us', 50), ('frame_sync_gate', 1),
+)
+_CAM_STR_VALIDATORS = {
+    'device_id': lambda v: bool(v) and len(v) < 64 and all(c.isalnum() or c in '_-.' for c in v),
+    'sensor': lambda v: v in ('sc4336p', 'sc450ai', 'sc500ai', 'imx662'),
+    'codec': lambda v: v in ('h264', 'h265'),
+    'ptp_mode': lambda v: v in ('software', 'off'),
+    'rc_mode': lambda v: v in ('cbr', 'vbr'),
+    'frame_sync': lambda v: v in ('off', 'software', 'external'),
+    'external_edge': lambda v: v in ('rising', 'falling'),
+    'interface': lambda v: bool(v) and len(v) < 16 and all(c.isalnum() or c in '_-.' for c in v),
+    'ip': lambda v: _is_ipv4(v),
+    'netmask': lambda v: _is_ipv4(v),
+    'gateway': lambda v: _is_ipv4(v),
+}
+_CAM_NUM_RANGES = {
+    'width': (640, 2560), 'height': (360, 1440), 'fps': (1, 30), 'bitrate_kbps': (64, 20000),
+    'gop': (1, 300), 'rtsp_port': (1, 65535), 'ptp_domain': (0, 127), 'freeze_timeout_ms': (1000, 60000),
+    'watchdog': (0, 2), 'mirror': (0, 1), 'flip': (0, 1), 'gain_auto': (1, 1),
+    'gain_max_q10': (1024, 16384), 'digital_gain_max_q10': (1024, 2048), 'isp_gain_max_q10': (1024, 4096),
+    'ae_auto': (0, 1), 'gain_q10': (1024, 262144), 'awb_auto': (0, 1),
+    'wb_r': (1, 4095), 'wb_g': (1, 4095), 'wb_b': (1, 4095),
+    'drc': (0, 1), 'denoise': (0, 1), 'sharpen': (0, 1), 'dehaze': (0, 1),
+    'brightness': (0, 100), 'contrast': (0, 100), 'saturation': (0, 100),
+    'low_delay': (0, 1), 'profile': (0, 2), 'jpeg_quality': (1, 99), 'capture_pts_assumed': (0, 1),
+    'wdr': (0, 1), 'gamma': (0, 1), 'shading': (0, 1), 'defect_pixel': (0, 1), 'ldci': (0, 1),
+    'frame_phase_us': (0, 999999), 'frame_tolerance_us': (10, 2000), 'frame_sync_gate': (0, 1),
+}
+
+
+def _is_ipv4(value):
+    try:
+        ipaddress.IPv4Address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _cam_config_set(cfg, key, value):
+    text = str(value)
+    if key in _CAM_STR_VALIDATORS:
+        if not _CAM_STR_VALIDATORS[key](text):
+            raise ValueError(f'invalid camera.conf value for {key}: {text!r}')
+        cfg[key] = text
+        return
+    if not text or not text.isdigit():
+        raise ValueError(f'invalid numeric camera.conf value for {key}: {text!r}')
+    num = int(text, 10)
+    if num > 10000000:
+        raise ValueError(f'camera.conf value out of range for {key}: {num}')
+    if key == 'exposure_level':
+        if num > 5:
+            raise ValueError(f'invalid exposure_level: {num}')
+        cfg['exposure_level'] = num
+        if num:
+            cfg['exposure_us'] = _EXPOSURE_LEVELS_US[num]
+        return
+    if key == 'exposure_us':
+        if not 1 <= num <= 1000000:
+            raise ValueError(f'invalid exposure_us: {num}')
+        cfg['exposure_us'] = num
+        cfg['exposure_level'] = 0
+        return
+    if key not in _CAM_NUM_RANGES:
+        raise ValueError(f'unknown camera.conf key: {key}')
+    lo, hi = _CAM_NUM_RANGES[key]
+    if not lo <= num <= hi:
+        raise ValueError(f'camera.conf {key}={num} outside [{lo}, {hi}]')
+    cfg[key] = num
+
+
+def _cam_config_validate(cfg):
+    if (not 1024 <= cfg['gain_max_q10'] <= 16384 or not 1024 <= cfg['digital_gain_max_q10'] <= 2048 or
+            not 1024 <= cfg['isp_gain_max_q10'] <= 4096 or cfg['gain_auto'] != 1 or
+            cfg['exposure_level'] > 5 or
+            (cfg['exposure_level'] and cfg['exposure_us'] != _EXPOSURE_LEVELS_US[cfg['exposure_level']]) or
+            not 1 <= cfg['fps'] <= 30 or (cfg['width'] & 1) or (cfg['height'] & 1) or
+            cfg['external_edge'] not in ('rising', 'falling') or
+            (not cfg['ae_auto'] and cfg['exposure_us'] > 1000000 // cfg['fps']) or
+            (cfg['wdr'] and cfg['sensor'] not in ('sc450ai', 'sc500ai'))):
+        raise ValueError('camera.conf failed validation')
+    if cfg['frame_sync'] == 'off':
+        return
+    if (cfg['sensor'] != 'sc4336p' or cfg['wdr'] or cfg['ae_auto'] or cfg['fps'] < 3 or
+            cfg['exposure_us'] + 500 >= 1000000 // cfg['fps'] or not cfg['capture_pts_assumed'] or
+            cfg['frame_phase_us'] * cfg['fps'] >= 1000000 or
+            cfg['frame_tolerance_us'] * cfg['fps'] >= 250000):
+        raise ValueError('camera.conf failed frame_sync validation')
+    if cfg['frame_sync'] == 'external':
+        return
+    if cfg['frame_sync'] != 'software' or cfg['ptp_mode'] != 'software':
+        raise ValueError('camera.conf software frame_sync requires ptp_mode=software')
+
+
+def apply_deploy_to_config(config_path, deploy_path):
+    """Pure-Python equivalent of `camera_ctl -c camera.conf apply-deploy deploy.json`."""
+    config_path = Path(config_path)
+    deploy_path = Path(deploy_path)
+    cfg = dict(_CAM_CONFIG_DEFAULTS)
+    for row, raw in enumerate(config_path.read_text(encoding='ascii').splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '=' not in line:
+            raise ValueError(f'invalid configuration at {config_path}:{row}')
+        k, v = line.split('=', 1)
+        _cam_config_set(cfg, k.strip(), v.strip())
+    _cam_config_validate(cfg)
+    deploy = json.loads(deploy_path.read_text(encoding='ascii'))
+    if not isinstance(deploy, dict) or not set(deploy).issubset({'network', 'target', 'capture'}):
+        raise ValueError('invalid deploy.json top-level groups')
+    network = deploy.get('network')
+    if not isinstance(network, dict) or set(network) != {'interface', 'ip', 'netmask', 'gateway'}:
+        raise ValueError('deploy.json requires network.{interface,ip,netmask,gateway}')
+    for key in ('interface', 'ip', 'netmask', 'gateway'):
+        if not isinstance(network[key], str):
+            raise ValueError(f'deploy.json network.{key} must be a string')
+        _cam_config_set(cfg, key, network[key])
+    mask_inv = (~int(ipaddress.IPv4Address(cfg['netmask']))) & 0xffffffff
+    if mask_inv & (mask_inv + 1):
+        raise ValueError('deploy.json netmask is not contiguous')
+    if 'target' in deploy:
+        target = deploy['target']
+        if not isinstance(target, dict) or not set(target).issubset({'factory_ip', 'telnet_port'}):
+            raise ValueError('invalid deploy.json target group')
+        if 'factory_ip' in target and (not isinstance(target['factory_ip'], str) or not _is_ipv4(target['factory_ip'])):
+            raise ValueError('invalid deploy.json target.factory_ip')
+        if 'telnet_port' in target and (isinstance(target['telnet_port'], bool) or not isinstance(target['telnet_port'], int) or not 1 <= target['telnet_port'] <= 65535):
+            raise ValueError('invalid deploy.json target.telnet_port')
+    if 'capture' in deploy:
+        capture = deploy['capture']
+        capture_map = {
+            'mode': 'frame_sync', 'phase_us': 'frame_phase_us', 'tolerance_us': 'frame_tolerance_us',
+            'gate_unsynced': 'frame_sync_gate', 'exposure_us': 'exposure_us', 'trigger_edge': 'external_edge',
+            'exposure_level': 'exposure_level', 'gain_auto': 'gain_auto',
+            'gain_max_q10': 'gain_max_q10', 'digital_gain_max_q10': 'digital_gain_max_q10',
+            'isp_gain_max_q10': 'isp_gain_max_q10',
+        }
+        if not isinstance(capture, dict) or 'mode' not in capture or not set(capture).issubset(capture_map):
+            raise ValueError('invalid deploy.json capture group')
+        if 'exposure_us' in capture and 'exposure_level' in capture:
+            raise ValueError('deploy.json capture cannot set both exposure_us and exposure_level')
+        mode_map = {'synchronized': 'software', 'external': 'external', 'free_running': 'off'}
+        mode = mode_map.get(capture['mode']) if isinstance(capture['mode'], str) else None
+        if not mode:
+            raise ValueError(f"invalid deploy.json capture.mode: {capture['mode']!r}")
+        _cam_config_set(cfg, 'frame_sync', mode)
+        if mode != 'off':
+            cfg['ae_auto'] = 0
+        for key, value in capture.items():
+            if key == 'mode':
+                continue
+            if key == 'trigger_edge':
+                if not isinstance(value, str):
+                    raise ValueError('deploy.json capture.trigger_edge must be a string')
+                _cam_config_set(cfg, capture_map[key], value)
+            elif key in ('gate_unsynced', 'gain_auto'):
+                if isinstance(value, bool):
+                    _cam_config_set(cfg, capture_map[key], '1' if value else '0')
+                elif isinstance(value, int):
+                    _cam_config_set(cfg, capture_map[key], str(value))
+                else:
+                    raise ValueError(f'invalid deploy.json capture.{key}')
+            else:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f'invalid deploy.json capture.{key}')
+                _cam_config_set(cfg, capture_map[key], str(value))
+    _cam_config_validate(cfg)
+    output = ''.join(f'{key}={cfg[key]}\n' for key, _ in _CAM_CONFIG_DEFAULTS)
+    tmp = config_path.with_suffix(config_path.suffix + '.tmp')
+    tmp.write_text(output, encoding='ascii')
+    tmp.replace(config_path)
+
+
 def private_directory(path):
     path = Path(path).resolve()
     if path == ROOT or ROOT in path.parents:
@@ -440,11 +627,10 @@ class Installer:
             deploy = json.loads((ROOT / 'deploy.json').read_text())
             deploy['network']['ip'] = self.args.address
             atomic_json(runtime / 'deploy.json', deploy)
-            # rcS applies deploy.json with this same parser at boot. Canonicalize
-            # now so the bound runtime hash also remains stable across startup.
-            subprocess.run([str(ROOT / 'build/host/camera_ctl'), '-c', str(runtime / 'camera.conf'),
-                            'apply-deploy', str(runtime / 'deploy.json')], check=True,
-                           stdout=sys.stdout, stderr=sys.stdout)
+            # rcS applies deploy.json with the same schema on target boot.
+            # Canonicalize in pure Python so the bound runtime hash stays
+            # stable across startup without requiring a host-built camera_ctl.
+            apply_deploy_to_config(runtime / 'camera.conf', runtime / 'deploy.json')
             if self.release_dir:
                 self._package_from_release(image, runtime, target_record, audit_file)
             else:
