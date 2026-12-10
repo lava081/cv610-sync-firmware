@@ -491,8 +491,20 @@ class Installer:
                 raise RuntimeError('prepared image changed: ' + name)
         return image
 
+    def _verify_early_rescue(self, t):
+        expected = self.state['rescue']['busybox_sha256']
+        busybox = t.run('sha256sum /bin/busybox').split()[0]
+        pid1 = t.run('sha256sum /proc/1/exe').split()[0]
+        markers = t.run('[ -f /run/rescue/active ] && [ -x /sbin/real-root-supervise ] && '
+                        '[ -x /sbin/rescue-watchdog ] && echo ok || echo bad').strip()
+        if busybox != expected or pid1 != expected or markers != 'ok':
+            raise RuntimeError('not connected to the expected early-initramfs rescue')
+
     def rescue(self, t, *, unmounted=False):
-        RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], require_pid1=True)
+        if self.state.get('rescue', {}).get('mode') == 'early_initramfs':
+            self._verify_early_rescue(t)
+        else:
+            RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], require_pid1=True)
         registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
                            '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
         if registered != 'absent' and t.run('/sbin/rescue-watchdog --status').strip() != 'RESCUE':
@@ -529,8 +541,12 @@ class Installer:
                 # A new probe invalidates destructive checkpoints, never authorizes
                 # continuing an interrupted transaction on a different boot.
                 self.state['phases'] = {}
+            target_mode = t.run('[ -e /proc/1/root/sbin/real-root-supervise ] && '
+                                '[ -e /proc/1/root/run/rescue/active ] && echo early_root || echo factory').strip()
             self.state.update(identity=actual, flash_profile=profile,
-                              volume='/dev/' + volumes[0]['device'])
+                              volume='/dev/' + volumes[0]['device'],
+                              target_mode=target_mode)
+            self.state.pop('device_id', None)
             self.state['probe'] = {
                 'kernel': t.run('uname -a; cat /proc/cmdline'),
                 'mtd_names': t.run('cat /proc/mtd'),
@@ -563,6 +579,13 @@ class Installer:
         config.mkdir(mode=0o700, exist_ok=True)
         with self.connect() as t:
             self.fresh_profile(t)
+            if self.state.get('target_mode') == 'early_root':
+                existing_id = t.run(
+                    'if [ -x /usr/bin/camera_ctl ] && [ -f /data/config/camera.conf ]; then '
+                    'camera_ctl -c /data/config/camera.conf get device_id 2>/dev/null || true; fi').strip()
+                if _CAM_STR_VALIDATORS['device_id'](existing_id):
+                    self.state['device_id'] = existing_id
+                    self.save()
             names = t.run('for d in /etc/ws73 /etc/wireless; do '
                           '[ ! -d "$d" ] || find "$d" -type f; done; true').splitlines()
             if len(names) > 256:
@@ -619,8 +642,9 @@ class Installer:
             runtime = self.work / 'runtime/config'
             runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
             template = (ROOT / 'board/hi3516cv610/overlay/etc/camera/camera.conf').read_text()
+            expected_id = self.state.get('device_id') or ('cv610-' + self.state['identity']['mac'].replace(':', ''))
             settings = {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps,
-                        'device_id': 'cv610-' + self.state['identity']['mac'].replace(':', '')}
+                        'device_id': expected_id}
             for key, value in settings.items():
                 template = re.sub(r'^' + key + r'=.*$', key + '=' + str(value), template, flags=re.M)
             (runtime / 'camera.conf').write_text(template)
@@ -712,6 +736,43 @@ class Installer:
 
     def phase_stage(self):
         self.require('probe')
+        if self.state.get('target_mode') == 'early_root':
+            try:
+                with self.connect() as t:
+                    self.fresh_profile(t)
+                    t.run('rm -f /proc/1/root/run/rescue/production-network-ready; '
+                          'for p in /proc/[0-9]*; do '
+                          'grep -q rescue-telnet "$p/cmdline" 2>/dev/null && kill -CONT "${p##*/}" 2>/dev/null || true; '
+                          'done; '
+                          "ifconfig | grep -q 'addr:" + MAINTENANCE.replace('.', r'\.') + " ' || "
+                          'ifconfig eth0:rescue ' + MAINTENANCE + ' netmask 255.255.255.0 up')
+            except (OSError, TimeoutError):
+                pass
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    with self.connect('rescue') as t:
+                        if t.run('[ -f /run/rescue/active ] && [ -x /sbin/real-root-supervise ] && '
+                                 '[ -x /sbin/rescue-watchdog ] && echo ok || echo bad').strip() != 'ok':
+                            raise RuntimeError('port 2323 is not the authentic early-initramfs rescue')
+                        busybox = t.run('sha256sum /bin/busybox').split()[0]
+                        if t.run('sha256sum /proc/1/exe').split()[0] != busybox:
+                            raise RuntimeError('early-initramfs PID 1 binary mismatch')
+                        accounts = {}
+                        for name in ('passwd', 'shadow', 'group'):
+                            actual = t.run('sha256sum /etc/' + name).split()[0]
+                            expected_file = self.args.accounts_dir / name
+                            if expected_file.is_file() and actual != digest(expected_file):
+                                raise RuntimeError('early-initramfs rescue does not use the standard private accounts')
+                            accounts[name] = actual
+                        self.state['rescue'] = {'mode': 'early_initramfs', 'busybox_sha256': busybox,
+                                                'account_sha256': accounts}
+                        self.save()
+                        return
+                except (OSError, TimeoutError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(1)
         if self.args.adopt_staged_dir:
             directory = self.args.adopt_staged_dir
             receipt = json.loads((directory / 'receipt.json').read_text())
@@ -846,6 +907,40 @@ class Installer:
     def phase_handoff(self):
         self.require('stage')
         self.images()
+        if self.state.get('rescue', {}).get('mode') == 'early_initramfs':
+            with self.connect('rescue') as t:
+                self._verify_early_rescue(t)
+                mounts = t.run('cat /proc/mounts')
+                if any(row.split()[1] == '/newroot' for row in mounts.splitlines()):
+                    RESCUE.planned_shutdown(t, '/newroot')
+                    t.run(': > /run/rescue/hold; rm -f /run/rescue/production-network-ready')
+                    # Stop application & recorder gracefully so watchdog ownership returns
+                    # to rescue-watchdog; never send catchable signals to child linuxrc.
+                    t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
+                          '[ "$(readlink "$p/root" 2>/dev/null)" = /newroot ] || continue; '
+                          'exe=$(readlink "$p/exe" 2>/dev/null || true); '
+                          'case "$exe" in */camera_service|*/camera_diagnostics) kill -TERM "$n" 2>/dev/null || true;; esac; '
+                          'done')
+                    registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+                                       '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+                    if registered != 'absent':
+                        t.run('/sbin/rescue-watchdog --wait-rescue', timeout=15)
+                    t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
+                          '[ "$(readlink "$p/root" 2>/dev/null)" = /newroot ] || continue; '
+                          'kill -KILL "$n" 2>/dev/null || true; done; sleep 1')
+                    mounts = t.run('cat /proc/mounts')
+                    paths = sorted((row.split()[1] for row in mounts.splitlines()
+                                    if row.split()[1] == '/newroot' or row.split()[1].startswith('/newroot/')),
+                                   key=len, reverse=True)
+                    for path in paths:
+                        t.run('umount ' + shlex.quote(path))
+                else:
+                    registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+                                       '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+                    if registered != 'absent':
+                        t.run('/sbin/rescue-watchdog --wait-rescue', timeout=15)
+                self.rescue(t, unmounted=True)
+            return
         # Factory takeover only. Existing early PID1 upgrades must use their
         # watchdog hold protocol; never send init signals to a child linuxrc.
         ready = False
@@ -1009,12 +1104,11 @@ class Installer:
         with self.connect('rescue') as t:
             self.rescue(t, unmounted=True)
             self.offline_verify(t, image.parent)
-            self.staging(t, image.stat().st_size + self.args.mtd_helper.stat().st_size)
+            self.staging(t, self.args.mtd_helper.stat().st_size + 131072)
             TELNET.upload_bytes(t, self.args.mtd_helper.read_bytes(), RAM + '/mtd-preflight')
             t.run('chmod 700 ' + RAM + '/mtd-preflight')
             before = self.scan(t)
             validate_kernel_scan(before, image.stat().st_size)
-            TELNET.upload_bytes(t, image.read_bytes(), RAM + '/kernel.uImage')
             self.rescue(t, unmounted=True)
             protected = t.run('sha256sum /dev/mtd0 /dev/mtd1')
             if protected != self.state['probe']['protected_sha256']:
@@ -1024,8 +1118,16 @@ class Installer:
                 already_written = True
             except KernelMismatch:
                 already_written = False
-            if not already_written:
-                t.run('set -e; flash_eraseall /dev/mtd2; nandwrite -p /dev/mtd2 ' + RAM + '/kernel.uImage; sync', timeout=180)
+            if already_written:
+                self.state['kernel_scan'] = before
+                self.state['kernel_programming'] = 'verified_existing_image_no_erase'
+                return
+            self.staging(t, image.stat().st_size + self.args.mtd_helper.stat().st_size)
+            TELNET.upload_bytes(t, image.read_bytes(), RAM + '/kernel.uImage')
+            self.rescue(t, unmounted=True)
+            if t.run('sha256sum /dev/mtd0 /dev/mtd1') != protected:
+                raise RuntimeError('protected boot/environment changed before kernel write')
+            t.run('set -e; flash_eraseall /dev/mtd2; nandwrite -p /dev/mtd2 ' + RAM + '/kernel.uImage; sync', timeout=180)
             after = self.scan(t)
             if after != before:
                 raise RuntimeError('kernel bad-block map changed during programming; do not reboot')
@@ -1033,7 +1135,7 @@ class Installer:
             if t.run('sha256sum /dev/mtd0 /dev/mtd1') != protected:
                 raise RuntimeError('protected boot/environment hash changed; do not reboot')
             self.state['kernel_scan'] = after
-            self.state['kernel_programming'] = 'verified_existing_image_no_erase' if already_written else 'programmed_and_readback_verified'
+            self.state['kernel_programming'] = 'programmed_and_readback_verified'
             t.run('rm ' + RAM + '/kernel.uImage')
 
     def phase_reboot(self):
@@ -1135,7 +1237,7 @@ class Installer:
             if (configured_mode != 'software' or configured_gate != '1' or
                     state.get('capture_mode') != configured_mode):
                 raise RuntimeError('active capture service is not the formal synchronized deployment')
-            expected_id = 'cv610-' + self.state['identity']['mac'].replace(':', '')
+            expected_id = self.state.get('device_id') or ('cv610-' + self.state['identity']['mac'].replace(':', ''))
             if t.run('camera_ctl -c /data/config/camera.conf get device_id').strip() != expected_id:
                 raise RuntimeError('installed device identity differs from the original target')
             proof = json.loads((self.work / 'configuration-proof.json').read_text())

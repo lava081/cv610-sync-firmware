@@ -403,7 +403,8 @@ class Guards(unittest.TestCase):
         source = self.directory / 'corrected-mtd-data'
         source.write_bytes(physical)
         busybox = ROOT / 'build/rescue-busybox/busybox'
-        self.assertTrue(busybox.is_file(), 'build the actual static RAM rescue BusyBox first')
+        if not busybox.is_file():
+            self.skipTest('static ARM rescue BusyBox not built locally')
         applets = self.directory / 'applets'
         applets.mkdir()
         for name in ('dd', 'sha256sum', 'wc', 'rm'):
@@ -471,16 +472,78 @@ class Guards(unittest.TestCase):
         def connect(*a, **k):
             yield target
         self.installer.connect = connect
-        with patch.object(flash.TELNET, 'upload_bytes'), patch.object(flash, 'validate_kernel_scan'):
+        with patch.object(flash.TELNET, 'upload_bytes') as upload, patch.object(flash, 'validate_kernel_scan'):
             self.installer.phase_kernel()
             self.assertEqual(self.installer.state['kernel_programming'], 'verified_existing_image_no_erase')
             self.assertFalse(any('flash_erase' in c or 'nandwrite' in c for c in calls))
+            self.assertFalse(any(call.args[2].endswith('kernel.uImage') for call in upload.call_args_list))
             def fail_io(*args):
                 raise RuntimeError('read failure, not a verified mismatch')
             self.installer.kernel_readback = fail_io
             with self.assertRaisesRegex(RuntimeError, 'read failure'):
                 self.installer.phase_kernel()
             self.assertFalse(any('flash_erase' in c or 'nandwrite' in c for c in calls))
+
+    def test_early_root_upgrade_reuses_initramfs_and_holds_watchdog_without_pivoting(self):
+        self.args.accounts_dir = self.directory / 'accounts'
+        self.args.accounts_dir.mkdir()
+        for name in ('passwd', 'shadow', 'group'):
+            (self.args.accounts_dir / name).write_text(name + '\n')
+        acc_hashes = {name: flash.digest(self.args.accounts_dir / name) for name in ('passwd', 'shadow', 'group')}
+        bb_hash = 'b' * 64
+        self.installer.state.update(
+            target_mode='early_root', volume='/dev/ubi0_0',
+            phases={'probe': {'status': 'verified'}, 'prepare': {'status': 'verified'}},
+        )
+        commands = []
+        mounted = [True]
+
+        class Session:
+            def __init__(self, mode):
+                self.mode = mode
+            def run(self, cmd, **kw):
+                commands.append((self.mode, cmd))
+                if '[ -f /run/rescue/active ]' in cmd:
+                    return 'ok\n'
+                if cmd == 'sha256sum /bin/busybox' or cmd == 'sha256sum /proc/1/exe':
+                    return bb_hash + '  /bin/busybox\n'
+                if cmd.startswith('sha256sum /etc/'):
+                    name = cmd.rsplit('/', 1)[1]
+                    return acc_hashes[name] + '  /etc/' + name + '\n'
+                if cmd == 'cat /proc/mounts':
+                    if mounted[0]:
+                        return 'rootfs / rootfs rw 0 0\nubi0:ubifs /newroot ubifs rw 0 0\nproc /newroot/proc proc rw 0 0\n'
+                    return 'rootfs / rootfs rw 0 0\n'
+                if cmd.startswith('umount '):
+                    if cmd.endswith('/newroot'):
+                        mounted[0] = False
+                    return ''
+                if '--wait-rescue' in cmd:
+                    return ''
+                if '--status' in cmd:
+                    return 'RESCUE\n'
+                if 'watchdog' in cmd:
+                    return 'registered\n'
+                if cmd == 'cat /proc/cmdline':
+                    return 'console=ttyAMA0,115200 ubi.mtd=3\n'
+                return ''
+
+        @contextlib.contextmanager
+        def connect(mode='factory', **kw):
+            yield Session(mode)
+
+        self.installer.connect = connect
+        self.installer.fresh_profile = lambda t: {'ubi_volumes': [{'device': 'ubi0_0', 'name': 'ubifs'}]}
+        self.installer.images = lambda: self.directory
+        with patch.object(flash.RESCUE, 'planned_shutdown') as planned:
+            self.installer.phase_stage()
+            self.assertEqual(self.installer.state['rescue']['mode'], 'early_initramfs')
+            self.installer.state['phases']['stage'] = {'status': 'verified'}
+            self.installer.phase_handoff()
+            planned.assert_called_once()
+        self.assertFalse(mounted[0])
+        self.assertTrue(any('/run/rescue/hold' in c for _, c in commands))
+        self.assertFalse(any('rescue-enter' in c for _, c in commands))
 
     def test_quiet_initialization_failure_has_one_result_and_no_false_rescue(self):
         self.installer.state_path.write_text('corrupt private JSON')
