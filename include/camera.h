@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CAM_VERSION "0.2.1"
+#define CAM_VERSION "0.2.2"
 #define CAM_MAX_FRAME (2 * 1024 * 1024)
 #define CAM_SOCKET "/run/camera/control.sock"
 struct cam_config {
