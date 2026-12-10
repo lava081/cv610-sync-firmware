@@ -4,11 +4,35 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'skills/**'
+    paths:
+      - 'Makefile'
+      - 'src/**'
+      - 'include/**'
+      - 'tools/**'
+      - 'board/**'
+      - 'configs/**'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
       - 'LICENSES/**'
+      - 'scripts/build-early-initramfs.py'
+      - 'scripts/build-kernel.sh'
+      - 'scripts/build-rescue-busybox.sh'
+      - 'scripts/build-rt-media.sh'
+      - 'scripts/build-system.sh'
+      - 'scripts/export-rt-media.py'
+      - 'scripts/factory_preserve.py'
+      - 'scripts/fetch-deps.py'
+      - 'scripts/flash_geometry.py'
+      - 'scripts/kernel_abi.py'
+      - 'scripts/package-firmware.py'
+      - 'scripts/repack-board-kernel.py'
+      - 'scripts/rt_variant.py'
+      - 'scripts/runtime_data_preserve.py'
+      - 'scripts/stage_rt_media.py'
+      - 'scripts/verify-early-initramfs.py'
+      - 'tests/test_*.c'
+      - 'tests/test_kernel_board.py'
+      - 'tests/test_factory_preserve.py'
   workflow_dispatch:
 
 permissions:
