@@ -766,7 +766,7 @@ class Guards(unittest.TestCase):
         self.assertEqual(updated, split_prof)
         self.assertEqual(inst.state['ubi_layout'], 'split_ro_rw')
         self.assertEqual(inst.state['data_volume'], '/dev/ubi0_1')
-        self.assertTrue(any(call.args[2].endswith('/ubi-busybox') for call in up.call_args_list))
+        self.assertTrue(any(call.args[2].endswith('/busybox') for call in up.call_args_list))
         mkvol_cmd = next(c for c in executed if 'ubirmvol -n' in c)
         self.assertIn('ubirmvol -n 0 /dev/ubi0', mkvol_cmd)
         self.assertIn('ubimkvol -n 0 -t static -N rootfs -s 33521664 /dev/ubi0', mkvol_cmd)

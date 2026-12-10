@@ -1119,12 +1119,13 @@ class Installer:
                 raise RuntimeError('target rescue lacks ubimkvol/ubirmvol and no rescue BusyBox helper is available')
             bb = Path(bb)
             self.staging(t, bb.stat().st_size + 262144)
-            TELNET.upload_bytes(t, bb.read_bytes(), RAM + '/ubi-busybox')
-            t.run('chmod 700 ' + RAM + '/ubi-busybox')
-            if t.run(RAM + '/ubi-busybox --list | grep -qx ubimkvol && ' +
-                     RAM + '/ubi-busybox --list | grep -qx ubirmvol && echo ok || echo bad').strip() != 'ok':
+            t.run('rm -f ' + RAM + '/ubi-busybox ' + RAM + '/busybox')
+            TELNET.upload_bytes(t, bb.read_bytes(), RAM + '/busybox')
+            t.run('chmod 700 ' + RAM + '/busybox')
+            if t.run(RAM + '/busybox --list | grep -qx ubimkvol && ' +
+                     RAM + '/busybox --list | grep -qx ubirmvol && echo ok || echo bad').strip() != 'ok':
                 raise RuntimeError('uploaded rescue BusyBox helper lacks ubimkvol/ubirmvol')
-            prefix = RAM + '/ubi-busybox '
+            prefix = RAM + '/busybox '
             uploaded_bb = True
         try:
             t.run(
@@ -1138,7 +1139,7 @@ class Installer:
             )
         finally:
             if uploaded_bb:
-                t.run('rm -f ' + RAM + '/ubi-busybox')
+                t.run('rm -f ' + RAM + '/busybox ' + RAM + '/ubi-busybox')
         new_profile = parse_probe(t.run(PROBE_COMMAND))
         if (geometry_from_probe(new_profile) != geometry_from_probe(self.state['flash_profile']) or
                 new_profile['mtd'] != self.state['flash_profile']['mtd']):
@@ -1257,8 +1258,9 @@ class Installer:
                           '/system/data/diagnostics /system/data/version /system/data/factory/etc; '
                           'chmod 700 /system/data/config /system/data/diagnostics; '
                           'rm -rf /system/data/factory/etc/ws73 /system/data/factory/etc/wireless; '
-                          'tar -xzf ' + RAM + '/data-seed.tar.gz -C /system/data; '
-                          'rm -f ' + RAM + '/data-seed.tar.gz; sync')
+                          'gzip -dc ' + RAM + '/data-seed.tar.gz > ' + RAM + '/data-seed.tar; '
+                          'tar -xf ' + RAM + '/data-seed.tar -C /system/data; '
+                          'rm -f ' + RAM + '/data-seed.tar ' + RAM + '/data-seed.tar.gz; sync')
                 links = t.run('printf "%s|%s\\n" "$(readlink /system/etc/ws73)" "$(readlink /system/etc/wireless)"').strip()
                 if links != '/data/factory/etc/ws73|/data/factory/etc/wireless':
                     raise RuntimeError('static rootfs factory calibration symlinks missing')
