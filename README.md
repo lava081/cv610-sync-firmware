@@ -33,7 +33,7 @@ python3 scripts/camera-control.py rtsp://192.168.50.21/live get status health
 python3 scripts/camera-control.py rtsp://192.168.50.21/live get frames --after-seq 0 --limit 16
 ```
 
-配置写入和重启动作使用独立设备令牌，调用方式见 [运行时控制](docs/runtime-control.md)。Telnet 用于烧录和调试。
+局域网环境下读写参数和重启动作均无需凭据，调用方式见 [运行时控制](docs/runtime-control.md)。Telnet 用于烧录和调试。
 
 ## 构建
 
@@ -60,6 +60,14 @@ make host
 [deploy.json](deploy.json) 定义部署地址与采集方式，默认部署地址为 `192.168.50.21`，固定维护地址为 `192.168.1.168`。修改配置无需重新编译，采集模式、边沿和曝光等参数在下次服务启动时生效。已部署设备通过 RTSP 控制接口修改配置与重启服务，详见 [运行时控制](docs/runtime-control.md)。
 
 持久诊断记录、复位信息与导出方式见 [复位诊断](docs/diagnostics.md)。
+
+## 版本号规范
+
+固件版本号在 `include/camera.h` 的 `CAM_VERSION` 中定义，采用标准三段式语义版本号 `MAJOR.MINOR.PATCH`（不使用 `-dev` 后缀；CI 自动发布标签格式为 `<版本>-<短提交哈希>`）：
+
+- **小版本号（PATCH，`x.y.Z`）**：板端固件需要更新的普通功能新增、兼容改进与缺陷修复（主机端调用方式保持兼容、无需协同改动）时递增。
+- **中版本号（MINOR，`x.Y.0`）**：破坏性更新——即主机端使用摄像头功能的行为需要协同更改（如 RTSP 控制协议/鉴权变化、元数据或配置结构不兼容调整等）时递增，并将小版本号归零。
+- **大版本号（MAJOR，`X.0.0`）**：必须由人工明确指定方可推进，禁止自动递增。
 
 ## 许可证
 
