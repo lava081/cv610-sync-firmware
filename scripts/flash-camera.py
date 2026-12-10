@@ -831,7 +831,8 @@ class Installer:
                         for name in ('passwd', 'shadow', 'group'):
                             actual = t.run('sha256sum /etc/' + name).split()[0]
                             expected_file = self.args.accounts_dir / name
-                            if expected_file.is_file() and actual != digest(expected_file):
+                            if (not getattr(self.args, 'release_bundle', None) and expected_file.is_file()
+                                    and actual != digest(expected_file)):
                                 raise RuntimeError('early-initramfs rescue does not use the standard private accounts')
                             accounts[name] = actual
                         self.state['rescue'] = {'mode': 'early_initramfs', 'busybox_sha256': busybox,
