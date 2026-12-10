@@ -156,6 +156,114 @@ class Installer:
         self.connector = connector or TELNET.Telnet
         self.l2 = l2
         self.deadline = time.monotonic() + getattr(args, 'timeout', 1800)
+        self.rescue_busybox = None
+        self.release_dir = self._init_release_bundle() if getattr(args, 'release_bundle', None) else None
+
+    def _init_release_bundle(self):
+        bundle = Path(self.args.release_bundle).resolve()
+        if bundle.is_file():
+            unpacked = self.work / 'release-bundle'
+            marker = unpacked / '.source.json'
+            source_info = {'path': str(bundle), 'size': bundle.stat().st_size, 'mtime_ns': bundle.stat().st_mtime_ns}
+            if not marker.is_file() or json.loads(marker.read_text()) != source_info:
+                if unpacked.exists():
+                    shutil.rmtree(unpacked)
+                unpacked.mkdir(parents=True, exist_ok=True, mode=0o700)
+                subprocess.run(
+                    ['tar', '-xzf', str(bundle), '-C', str(unpacked),
+                     '--exclude=*/legal-info/*', '--exclude=*/debug-symbols/*'],
+                    check=True, stdout=sys.stdout, stderr=sys.stdout)
+                atomic_json(marker, source_info)
+            search_root = unpacked
+        elif bundle.is_dir():
+            search_root = bundle
+        else:
+            raise ValueError('release bundle path does not exist: ' + str(bundle))
+        candidates = [search_root] + sorted(search_root.glob('artifacts/cam-*-rt'))
+        rel_dir = next((p for p in candidates if (p / 'manifest.json').is_file() and (p / 'rootfs.tar.gz').is_file()), None)
+        if rel_dir is None:
+            raise ValueError('release bundle missing artifacts/cam-*-rt with manifest.json and rootfs.tar.gz')
+        cpio_path = rel_dir / 'early-rescue/initramfs.cpio'
+        if not cpio_path.is_file():
+            raise ValueError('release bundle missing early-rescue/initramfs.cpio')
+        rescue_dir = self.work / 'release-rescue'
+        if not (rescue_dir / 'bin/busybox').is_file():
+            if rescue_dir.exists():
+                shutil.rmtree(rescue_dir)
+            rescue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with cpio_path.open('rb') as stream:
+                subprocess.run(
+                    ['cpio', '-idmu', '--quiet', 'bin/busybox', 'sbin/rescue-watchdog',
+                     'etc/passwd', 'etc/shadow', 'etc/group'],
+                    stdin=stream, cwd=str(rescue_dir), check=True)
+            for name in ('passwd', 'shadow', 'group'):
+                (rescue_dir / 'etc' / name).chmod(0o600)
+        self.args.accounts_dir = rescue_dir / 'etc'
+        self.args.watchdog_binary = rescue_dir / 'sbin/rescue-watchdog'
+        self.rescue_busybox = rescue_dir / 'bin/busybox'
+        return rel_dir
+
+    def _package_from_release(self, image, runtime, target_record, audit_file):
+        rel_manifest = json.loads((self.release_dir / 'manifest.json').read_text())
+        geom = geometry_from_probe(self.state['flash_profile'])
+        volumes = [v for v in self.state['flash_profile']['ubi_volumes'] if '/dev/' + v['device'] == self.state['volume']]
+        max_lebs = volumes[0]['reserved_lebs'] if volumes and volumes[0].get('reserved_lebs') else geom['max_leb_cnt']
+        image.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stage = self.work / 'release-stage'
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
+        s10_override = ROOT / 'board/hi3516cv610/overlay/etc/init.d/S10network'
+        script = '\n'.join([
+            'set -eu',
+            f'tar -xzf {shlex.quote(str(self.release_dir / "rootfs.tar.gz"))} -C {shlex.quote(str(stage))}',
+            f'rm -rf {shlex.quote(str(stage / "etc/ws73"))} {shlex.quote(str(stage / "etc/wireless"))}',
+            f'for d in etc/ws73 etc/wireless; do if [ -d {shlex.quote(str(self.work / "factory-config"))}/"$d" ]; then mkdir -p {shlex.quote(str(stage))}/"$d"; cp -a {shlex.quote(str(self.work / "factory-config"))}/"$d"/. {shlex.quote(str(stage))}/"$d"/; fi; done',
+            f'if [ -f {shlex.quote(str(s10_override))} ]; then cp {shlex.quote(str(s10_override))} {shlex.quote(str(stage / "etc/init.d/S10network"))}; chmod 755 {shlex.quote(str(stage / "etc/init.d/S10network"))}; fi',
+            f'mkdir -p {shlex.quote(str(stage / "data/config"))}',
+            f'cp {shlex.quote(str(runtime / "camera.conf"))} {shlex.quote(str(stage / "data/config/camera.conf"))}',
+            f'cp {shlex.quote(str(runtime / "deploy.json"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
+            f'chmod 600 {shlex.quote(str(stage / "data/config/camera.conf"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
+            f'mkfs.ubifs -r {shlex.quote(str(stage))} -o {shlex.quote(str(image / "rootfs.ubifs"))} '
+            f'-m {geom["min_io_size"]} -e {geom["leb_size"]} -c {max_lebs} -x lzo',
+        ])
+        subprocess.run(['fakeroot', 'sh', '-c', script], check=True, stdout=sys.stdout, stderr=sys.stdout)
+        shutil.rmtree(stage)
+        for name in ('kernel-reference.uImage', 'board-fit-identity.json'):
+            shutil.copy2(self.release_dir / name, image / name)
+        shutil.copy2(audit_file, image / 'dt-semantic-audit.json')
+        shutil.copy2(target_record, image / 'target-kernel-identity.json')
+        from factory_preserve import inventory
+        rows = inventory(self.work / 'factory-config')
+        inventory_sha = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        accounts = {name: digest(self.args.accounts_dir / name) for name in ('passwd', 'shadow', 'group')}
+        manifest = {
+            'format': 1,
+            'variant': 'rt',
+            'bootloader_image_included': False,
+            'source_release_manifest_sha256': digest(self.release_dir / 'manifest.json'),
+            'rt_media': rel_manifest['rt_media'],
+            'debug_symbols': rel_manifest['debug_symbols'],
+            'factory_preservation': {
+                'mode': 'configuration_only',
+                'source_inventory_sha256': inventory_sha,
+                'configuration_record': {'sha256': digest(self.work / 'configuration-proof.json')},
+                'account_policy': 'standard_private_accounts',
+                'account_sha256': accounts,
+            },
+            'runtime_data_preservation': {
+                'active_files': {
+                    'config/camera.conf': {'sha256': digest(runtime / 'camera.conf')},
+                    'config/deploy.json': {'sha256': digest(runtime / 'deploy.json')},
+                },
+            },
+            'target_kernel_compatibility': {'semantic_record': 'dt-semantic-audit.json'},
+            'artifacts': {
+                name: {'sha256': digest(image / name), 'size': (image / name).stat().st_size}
+                for name in ('rootfs.ubifs', 'kernel-reference.uImage')
+            },
+        }
+        atomic_json(image / 'manifest.json', manifest)
 
     def save(self):
         atomic_json(self.state_path, self.state)
@@ -173,7 +281,7 @@ class Installer:
     @contextlib.contextmanager
     def connect(self, mode='factory', *, allow_new_boot=False):
         host = {'factory': self.state.get('source_host', self.args.host),
-                'rescue': MAINTENANCE, 'deployed': MAINTENANCE}[mode]
+                'rescue': MAINTENANCE, 'deployed': self.args.address}[mode]
         expected = self.state.get('identity')
         transition = mode == 'deployed' and allow_new_boot
         peer = self.l2_verify(host, None if transition else expected['mac'] if expected else self.args.mac)
@@ -368,12 +476,16 @@ class Installer:
         self.prepare_control_token()
         image = self.args.image.resolve()
         if not (image / 'manifest.json').is_file():
-            if not self.args.kernel_dir:
-                raise ValueError('building a target package requires --kernel-dir matching the collected FDT')
+            if not self.args.kernel_dir and not self.release_dir:
+                raise ValueError('building a target package requires --kernel-dir or --release-bundle')
             target_record = self.args.target_kernel_record
+            audit_file = None
             if not target_record:
                 from flash_fdt import audit_runtime_fdt
-                static_dt = self.args.kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb'
+                static_dt = (self.release_dir / 'factory-board.dtb' if self.release_dir
+                             else self.args.kernel_dir / 'arch/arm/boot/dts/hi3516cv610-demb.dtb')
+                kernel_img = (self.release_dir / 'kernel-reference.uImage' if self.release_dir
+                              else self.args.kernel_dir / 'uImage')
                 audit = audit_runtime_fdt(self.work / 'runtime.dtb', static_dt)
                 target_directory = self.work / 'target-kernel'
                 target_directory.mkdir(mode=0o700, exist_ok=True)
@@ -381,7 +493,7 @@ class Installer:
                 atomic_json(audit_file, audit)
                 target_record = target_directory / 'target-kernel-identity.json'
                 atomic_json(target_record, {
-                    'format': 1, 'selected_kernel': {'sha256': digest(self.args.kernel_dir / 'uImage')},
+                    'format': 1, 'selected_kernel': {'sha256': digest(kernel_img)},
                     'selected_static_dt_sha256': digest(static_dt),
                     'dt_semantic_receipt_sha256': digest(audit_file)})
             runtime = self.work / 'runtime/config'
@@ -400,15 +512,18 @@ class Installer:
             subprocess.run([str(ROOT / 'build/host/camera_ctl'), '-c', str(runtime / 'camera.conf'),
                             'apply-deploy', str(runtime / 'deploy.json')], check=True,
                            stdout=sys.stdout, stderr=sys.stdout)
-            command = [sys.executable, str(ROOT / 'scripts/package-firmware.py'),
-                       '--factory-config-dir', str(self.work / 'factory-config'),
-                       '--factory-config-record', str(self.work / 'configuration-proof.json'),
-                       '--accounts-dir', str(self.args.accounts_dir),
-                       '--geometry-from', str(self.work / 'probe.json'),
-                       '--runtime-data-root', str(runtime.parent), '--kernel-dir', str(self.args.kernel_dir),
-                       '--rt-media-dir', str(self.args.rt_media_dir), '--output-dir', str(image)]
-            command += ['--target-kernel-record', str(target_record)]
-            subprocess.run(command, check=True, stdout=sys.stdout, stderr=sys.stdout)
+            if self.release_dir:
+                self._package_from_release(image, runtime, target_record, audit_file)
+            else:
+                command = [sys.executable, str(ROOT / 'scripts/package-firmware.py'),
+                           '--factory-config-dir', str(self.work / 'factory-config'),
+                           '--factory-config-record', str(self.work / 'configuration-proof.json'),
+                           '--accounts-dir', str(self.args.accounts_dir),
+                           '--geometry-from', str(self.work / 'probe.json'),
+                           '--runtime-data-root', str(runtime.parent), '--kernel-dir', str(self.args.kernel_dir),
+                           '--rt-media-dir', str(self.args.rt_media_dir), '--output-dir', str(image)]
+                command += ['--target-kernel-record', str(target_record)]
+                subprocess.run(command, check=True, stdout=sys.stdout, stderr=sys.stdout)
         manifest = json.loads((image / 'manifest.json').read_text())
         if manifest['variant'] != 'rt' or manifest.get('bootloader_image_included'):
             raise RuntimeError('only an RT package without bootloader image is accepted')
@@ -505,7 +620,7 @@ class Installer:
                 raise ValueError('standard private account input must be a regular file: ' + name)
             shutil.copyfile(source, accounts / name)
             (accounts / name).chmod(0o600)
-        bundle, receipt = RESCUE.build_bundle(accounts.parent, self.work / 'rescue')
+        bundle, receipt = RESCUE.build_bundle(accounts.parent, self.work / 'rescue', busybox=self.rescue_busybox)
         root = bundle.parent / 'root'
         watchdog = self.args.watchdog_binary
         if b'INTERP' in subprocess.check_output(['readelf', '-l', str(watchdog)]):
@@ -930,14 +1045,12 @@ class Installer:
             report['matched_module_count'] = len(module_hashes)
             report['mac_transition'] = {'before': self.state['identity']['mac'], 'after': actual['mac'],
                                         'proof_mode': proof_mode}
-            for address in (self.args.address, MAINTENANCE):
-                if not re.search(r'inet (?:addr:)?' + re.escape(address) + r'(?:\s|$)', report['addresses']):
-                    raise RuntimeError('required deployment/maintenance address is not configured')
+            if not re.search(r'inet (?:addr:)?' + re.escape(self.args.address) + r'(?:\s|$)', report['addresses']):
+                raise RuntimeError('required deployment address is not configured')
             original_host = self.state.get('source_host')
             if original_host not in (MAINTENANCE, self.args.address) and re.search(
                     r'inet (?:addr:)?' + re.escape(original_host) + r'(?:\s|$)', report['addresses']):
                 raise RuntimeError('temporary factory-entry address remains configured after installation')
-            self.l2_verify(MAINTENANCE, actual['mac'])
             self.l2_verify(self.args.address, actual['mac'])
             atomic_json(self.work / 'installed.json', report)
 
@@ -989,6 +1102,7 @@ def main():
     parser.add_argument('--control-token-file', type=Path, help='explicit private token to retain for this device upgrade; default creates a new independent work-dir token')
     parser.add_argument('--accounts-dir', type=Path, default=ROOT / 'build/early-initramfs/root/etc')
     parser.add_argument('--kernel-dir', type=Path, help='validated RT build for a new package; target FDT audit is automatic')
+    parser.add_argument('--release-bundle', type=Path, help='published RT firmware release tarball or unpacked artifacts/cam-*-rt directory')
     parser.add_argument('--target-kernel-record', type=Path)
     parser.add_argument('--configuration-record', type=Path, help='exact configuration-only provenance record bound by the prepared package')
     parser.add_argument('--runtime-data-root', type=Path, help='exact private runtime config input bound by a prepared package')

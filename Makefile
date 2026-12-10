@@ -18,7 +18,7 @@ SDK_INCLUDES := -isystem $(SDK)/include/hisilicon -isystem $(SDK)/include/hisili
 .PHONY: all host arm test test-mtd-preflight system kernel rt-media-experimental firmware clean
 all: host arm
 host: build/host/camera_flight_dump build/host/camera_diagnostics build/host/test_flight_recorder build/host/camera_service build/host/camera_ctl build/host/test_core build/host/test_frame_sync build/host/test_capture_config build/host/test_gpio_reference build/host/test_clock_check
-arm: build/arm/camera_flight_dump build/arm/camera_diagnostics build/arm/test_flight_recorder build/arm/camera_service build/arm/camera_ctl build/arm/camera_service-sim build/arm/camera_latency build/arm/camera_netprobe build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check
+arm: build/arm/camera_flight_dump build/arm/camera_diagnostics build/arm/test_flight_recorder build/arm/camera_service build/arm/camera_ctl build/arm/camera_service-sim build/arm/camera_latency build/arm/camera_netprobe build/arm/mtd-preflight build/arm/test_frame_sync build/arm/test_capture_config build/arm/test_gpio_reference build/arm/test_clock_check
 build/host build/arm build/sdk:
 	mkdir -p $@
 build/host/mtd-preflight: tools/mtd-preflight.c | build/host

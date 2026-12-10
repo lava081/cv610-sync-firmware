@@ -32,7 +32,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build_bundle(factory_root, out):
+def build_bundle(factory_root, out, busybox=None):
     shadow = (factory_root / 'etc/shadow').read_text().splitlines()
     hashes = [line.split(':')[1] for line in shadow if line.startswith('root:') and ':' in line]
     passwd = [line.split(':') for line in (factory_root / 'etc/passwd').read_text().splitlines()
@@ -40,7 +40,7 @@ def build_bundle(factory_root, out):
     if (len(hashes) != 1 or not hashes[0] or hashes[0][0] in ('!', '*') or len(passwd) != 1 or
             len(passwd[0]) != 7 or passwd[0][2] != '0' or passwd[0][6] != '/bin/sh'):
         raise ValueError('a usable private root credential and UID 0 /bin/sh account are required')
-    binary = ROOT / 'build/rescue-busybox/busybox'
+    binary = Path(busybox) if busybox is not None else ROOT / 'build/rescue-busybox/busybox'
     if not binary.is_file():
         raise RuntimeError('run scripts/build-rescue-busybox.sh first')
     if b'INTERP' in subprocess.check_output(['readelf', '-l', str(binary)]):

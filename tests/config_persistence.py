@@ -118,7 +118,7 @@ def child_boot(root, read_only, separate, volatile):
     address = subprocess.check_output(ctl + ['ip'], text=True).strip()
     actions = (root / 'run/network-actions').read_text()
     assert f'eth0 {settings["network"]["ip"]} netmask' in actions, actions
-    assert 'eth0:factory 192.168.1.168 netmask 255.255.255.0 up' in actions, actions
+    assert 'eth0:factory 192.168.1.168' not in actions, actions
     expected = {'synchronized': 'software', 'external': 'external', 'free_running': 'off'}
     assert mode == expected[settings['capture']['mode']]
     assert address == settings['network']['ip']
