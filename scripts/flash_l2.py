@@ -13,6 +13,7 @@ import json
 import math
 import socket
 import struct
+import subprocess
 import time
 
 
@@ -37,7 +38,27 @@ def _mac_text(raw):
     return ":".join(f"{b:02x}" for b in raw)
 
 
-def interface_info(interface, source_ip=None):
+def _interface_ipv4s(interface, fallback_ip):
+    """Return all configured IPv4 interface objects on `interface`, primary first."""
+    found = []
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "dev", interface],
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                cidr = parts[parts.index("inet") + 1]
+                found.append(ipaddress.IPv4Interface(cidr))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    if not found:
+        found.append(ipaddress.IPv4Interface(f"{fallback_ip}/32"))
+    return found
+
+
+def interface_info(interface, source_ip=None, target_ip=None):
     """Read the selected interface's actual IPv4/MAC, rejecting non-Ethernet."""
     if not isinstance(interface, str) or not interface or len(interface.encode()) > 15:
         raise L2Error("Invalid Linux interface name")
@@ -49,12 +70,22 @@ def interface_info(interface, source_ip=None):
             hardware = fcntl.ioctl(control.fileno(), 0x8927, request)  # SIOCGIFHWADDR
         if struct.unpack_from("H", hardware, 16)[0] != 1:  # ARPHRD_ETHER
             raise L2Error(f"{interface} is not an Ethernet interface")
-        actual_ip = socket.inet_ntoa(address[20:24])
+        primary_ip = socket.inet_ntoa(address[20:24])
         local_mac = hardware[18:24]
         _mac(_mac_text(local_mac))
-        if source_ip is not None and str(ipaddress.IPv4Address(source_ip)) != actual_ip:
-            raise L2Error(f"Source IPv4 must match {interface}'s actual IPv4 ({actual_ip})")
-        return actual_ip, local_mac
+        ifaces = _interface_ipv4s(interface, primary_ip)
+        ips = [str(item.ip) for item in ifaces]
+        if source_ip is not None:
+            wanted = str(ipaddress.IPv4Address(source_ip))
+            if wanted not in ips:
+                raise L2Error(f"Source IPv4 must match {interface}'s actual IPv4 ({', '.join(ips)})")
+            return wanted, local_mac
+        if target_ip is not None:
+            target_addr = ipaddress.IPv4Address(target_ip)
+            for item in ifaces:
+                if target_addr in item.network:
+                    return str(item.ip), local_mac
+        return primary_ip, local_mac
     except (OSError, ValueError) as exc:
         raise L2Error(f"Cannot read Ethernet/IPv4 configuration for {interface}: {exc}") from exc
 
@@ -173,7 +204,7 @@ def verify(interface, ip, mac=None, source_ip=None, *, timeout=1.0):
     except ValueError as exc:
         raise L2Error(f"Invalid peer IPv4: {exc}") from exc
     expected = _mac_text(_mac(mac)) if mac is not None else None
-    actual_ip, local_mac = interface_info(interface, source_ip)
+    actual_ip, local_mac = interface_info(interface, source_ip, target_ip=ip)
     if ip == actual_ip:
         raise L2Error("Refusing to verify the host's own IPv4 as a board")
     peers = _probe(interface, [ip], actual_ip, local_mac, timeout=timeout)

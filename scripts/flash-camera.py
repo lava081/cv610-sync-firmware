@@ -207,7 +207,7 @@ class Installer:
         rel_manifest = json.loads((self.release_dir / 'manifest.json').read_text())
         geom = geometry_from_probe(self.state['flash_profile'])
         volumes = [v for v in self.state['flash_profile']['ubi_volumes'] if '/dev/' + v['device'] == self.state['volume']]
-        max_lebs = volumes[0]['reserved_lebs'] if volumes and volumes[0].get('reserved_lebs') else geom['max_leb_cnt']
+        max_lebs = volumes[0]['reserved_ebs']
         image.mkdir(parents=True, exist_ok=True, mode=0o700)
         stage = self.work / 'release-stage'
         if stage.exists():
@@ -225,7 +225,7 @@ class Installer:
             f'cp {shlex.quote(str(runtime / "deploy.json"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
             f'chmod 600 {shlex.quote(str(stage / "data/config/camera.conf"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
             f'mkfs.ubifs -r {shlex.quote(str(stage))} -o {shlex.quote(str(image / "rootfs.ubifs"))} '
-            f'-m {geom["min_io_size"]} -e {geom["leb_size"]} -c {max_lebs} -x lzo',
+            f'-m {geom["min_io_bytes"]} -e {geom["ubi_leb_bytes"]} -c {max_lebs} -x lzo',
         ])
         subprocess.run(['fakeroot', 'sh', '-c', script], check=True, stdout=sys.stdout, stderr=sys.stdout)
         shutil.rmtree(stage)
@@ -733,13 +733,13 @@ class Installer:
         try:
             with self.connect('rescue') as t:
                 RESCUE.inspect(t, self.state['rescue']['busybox_sha256'])
-                pivoted = t.run("awk '$2==\"/\"{print $3}' /proc/mounts").strip() == 'tmpfs'
-                if pivoted:
-                    if t.run('sha256sum /proc/1/exe').split()[0] == self.state['rescue']['busybox_sha256']:
-                        ready = True
-                    else:
-                        recovery_attempted = True
-                        self.recover_factory_sysinit(t)
+                if t.run('sha256sum /proc/1/exe').split()[0] == self.state['rescue']['busybox_sha256']:
+                    ready = True
+                    pivoted = True
+                elif t.run('readlink /proc/1/exe').strip() == '/oldroot/bin/busybox':
+                    pivoted = True
+                    recovery_attempted = True
+                    self.recover_factory_sysinit(t)
         except (OSError, TimeoutError):
             pass
         if not ready and not pivoted:
