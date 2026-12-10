@@ -314,6 +314,20 @@ def main():
         (out / 'runtime-data-inventory.json').chmod(0o600)
     for d in ['data', 'data/config', 'data/calibration', 'data/version', 'run', 'proc', 'sys', 'tmp', 'dev', 'var/log']:
         (stage / d).mkdir(parents=True, exist_ok=True)
+    generic_readonly_rootfs = not args.runtime_data_root and not args.factory_config_dir
+    if generic_readonly_rootfs:
+        factory_preservation['account_sha256'] = {
+            n: sha(stage / 'etc' / n) for n in ('passwd', 'shadow', 'group')
+        }
+        shutil.rmtree(stage / 'data')
+        (stage / 'data').mkdir(mode=0o755)
+        for rel in ('etc/ws73', 'etc/wireless'):
+            link = stage / rel
+            if link.is_symlink() or link.is_file():
+                link.unlink()
+            elif link.is_dir():
+                shutil.rmtree(link)
+            link.symlink_to('/data/factory/' + rel)
     (stage / 'etc/camera/VERSION').write_text(VERSION + '\n')
     (stage / 'etc/camera/VARIANT').write_text('rt\n')
     if not (stage / 'usr/sbin/telnetd').exists():
@@ -333,12 +347,33 @@ def main():
             os.utime(p, (EPOCH, EPOCH))
     os.utime(stage, (EPOCH, EPOCH))
     archive(stage, out / 'rootfs.tar.gz')
-    run('mkfs.jffs2', '-l', '-n', '-e', erase, '-s', page, '-r', stage, '-o', out / 'rootfs.nand.jffs2')
+    run('mkfs.jffs2', '-U', '-l', '-n', '-e', erase, '-s', page, '-r', stage, '-o', out / 'rootfs.nand.jffs2')
     # EC headers from the probe supply actual VID/data offsets. OOB and ECC
     # remain the NAND driver's responsibility and are never copied into images.
-    run('mkfs.ubifs', '-m', minimum, '-e', leb, '-c', max_leb_count, '-r', stage, '-o', out / 'rootfs.ubifs')
+    ubifs_max_lebs = max_leb_count
+    vol_type = 'static' if generic_readonly_rootfs else 'dynamic'
+    vol_name = 'rootfs' if generic_readonly_rootfs else 'ubifs'
+    if generic_readonly_rootfs:
+        # Lock static-volume UBIFS superblock max_leb_cnt to exact image LEB count
+        # so fs/ubifs/sb.c never auto-resizes beyond UBI_STATIC_VOLUME used_ebs.
+        limit = min(max_leb_count, (32 * 1024 * 1024) // leb)
+        for _ in range(4):
+            run('mkfs.ubifs', '-U', '-m', minimum, '-e', leb, '-c', limit, '-r', stage, '-o', out / 'rootfs.ubifs')
+            actual_lebs = (out / 'rootfs.ubifs').stat().st_size // leb
+            if actual_lebs == limit:
+                break
+            limit = actual_lebs
+        ubifs_max_lebs = limit
+    else:
+        run('mkfs.ubifs', '-U', '-m', minimum, '-e', leb, '-c', max_leb_count, '-r', stage, '-o', out / 'rootfs.ubifs')
     cfg = out / 'ubinize-template.cfg'
-    cfg.write_text('[rootfs]\nmode=ubi\nimage='+str(out / 'rootfs.ubifs')+'\nvol_id=0\nvol_type=dynamic\nvol_name=ubifs\nvol_size='+str(args.volume_mib)+'MiB\nvol_flags=autoresize\n')
+    if generic_readonly_rootfs:
+        cfg.write_text('[rootfs]\nmode=ubi\nimage=' + str(out / 'rootfs.ubifs') +
+                       '\nvol_id=0\nvol_type=static\nvol_name=rootfs\nvol_size=32MiB\n')
+    else:
+        cfg.write_text('[rootfs]\nmode=ubi\nimage=' + str(out / 'rootfs.ubifs') +
+                       '\nvol_id=0\nvol_type=dynamic\nvol_name=ubifs\nvol_size=' +
+                       str(args.volume_mib) + 'MiB\nvol_flags=autoresize\n')
     subpage = min(minimum, vid & -vid)
     run('ubinize', '-o', out / 'rootfs.ubi', '-m', minimum, '-p', erase, '-s', subpage, '-O', vid, cfg)
     for name in ['rootfs.nand.jffs2', 'rootfs.ubifs', 'rootfs.ubi']:
@@ -371,6 +406,8 @@ def main():
         if (ROOT / 'md' / name).is_file():
             copy(ROOT / 'md' / name, out / name)
     copy(ROOT / 'docs/interfaces.md', out / 'interfaces.md')
+    if (ROOT / 'build/arm/mtd-preflight').is_file():
+        copy(ROOT / 'build/arm/mtd-preflight', out / 'tools/mtd-preflight', 0o755)
     copy_project_licenses(out)
     if kernel.is_file():
         if kernel.stat().st_size > 4 * 1024 * 1024:
@@ -470,8 +507,12 @@ def main():
                 'deployment_config_runtime': True,
                 'flash': {**geometry, 'model_policy': 'read-mtd-ubi-geometry', 'capacity_bytes': flash_bytes,
                           'image_contains_oob': False, 'nand_ecc_owner': 'target-kernel-driver',
-                          'ubifs_max_leb_count': max_leb_count,
-                          'ubi_volume_template_mib': args.volume_mib, 'partition_layout_verified': False},
+                          'ubifs_max_leb_count': ubifs_max_lebs,
+                          'rootfs_volume_type': vol_type, 'rootfs_volume_name': vol_name,
+                          'rootfs_read_only': generic_readonly_rootfs,
+                          'separate_data_volume': generic_readonly_rootfs,
+                          'ubi_volume_template_mib': 32 if generic_readonly_rootfs else args.volume_mib,
+                          'partition_layout_verified': False},
                 'flash_capacity_check': {'passed': True, 'capacity_bytes': flash_bytes,
                                         'minimum_ubi_partition_bytes': minimum_ubi_partition_bytes,
                                         'bad_block_reserve_pebs': bad_block_pebs,

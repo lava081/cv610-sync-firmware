@@ -63,6 +63,11 @@ class GeometryTests(unittest.TestCase):
             flash.ubifs_geometry(image()[:-1])
         with self.assertRaisesRegex(ValueError, 'LEB count'):
             flash.validate_volume_image(image(maximum=100), profile(), '/dev/ubi0_0')
+        static_prof = profile()
+        static_prof['ubi_volumes'][0].update(name='rootfs', type='static', reserved_ebs=264)
+        self.assertEqual(flash.validate_volume_image(image(count=71, maximum=71), static_prof, '/dev/ubi0_0')[1]['type'], 'static')
+        with self.assertRaisesRegex(ValueError, 'immutable UBIFS'):
+            flash.validate_volume_image(image(count=71, maximum=264), static_prof, '/dev/ubi0_0')
 
     def test_partition_and_layout_must_be_verified(self):
         missing = profile()

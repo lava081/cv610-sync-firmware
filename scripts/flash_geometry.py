@@ -157,15 +157,18 @@ def validate_volume_image(data, profile, volume):
     if 'flash_profile' in profile:
         profile = profile['flash_profile']
     volumes = [v for v in profile['ubi_volumes'] if '/dev/' + v['device'] == volume]
-    if len(volumes) != 1 or volumes[0]['type'] != 'dynamic':
-        raise ValueError('target must be a probed dynamic UBI volume')
+    if len(volumes) != 1 or volumes[0]['type'] not in ('dynamic', 'static'):
+        raise ValueError('target must be a probed dynamic or static UBI volume')
     target = volumes[0]
     if target.get('block_mapped'):
         raise ValueError('REFUSED: target has a UBI block mapping')
     image = ubifs_geometry(data)
     if image['min_io_bytes'] != geometry['min_io_bytes'] or image['ubi_leb_bytes'] != target['leb_size']:
         raise ValueError('image/target geometry mismatch; regenerate with --geometry-from before flashing')
-    if image['leb_count'] > target['reserved_ebs'] or target['reserved_ebs'] > image['max_leb_count']:
+    if target['type'] == 'static':
+        if image['leb_count'] != image['max_leb_count'] or image['leb_count'] > target['reserved_ebs']:
+            raise ValueError('static UBI volume requires immutable UBIFS LEB count matching max_leb_count')
+    elif image['leb_count'] > target['reserved_ebs'] or target['reserved_ebs'] > image['max_leb_count']:
         raise ValueError('target volume LEB count is outside the UBIFS image range')
     if target['reserved_ebs'] * target['leb_size'] > geometry['partition_bytes']:
         raise ValueError('UBI volume exceeds its actual MTD partition')

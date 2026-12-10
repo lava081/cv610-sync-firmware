@@ -20,7 +20,8 @@ case "${ubi#ubi}:$index" in *[!0-9:]*) exit 2;; esac
 sys="/sys/class/ubi/$node"
 [ -d "$sys" ] || { echo 'UBI sysfs metadata unavailable' >&2; exit 1; }
 name=$(cat "$sys/name")
-[ "$(cat "$sys/type")" = dynamic ] || { echo 'UBIFS requires a dynamic UBI volume' >&2; exit 1; }
+vol_type=$(cat "$sys/type")
+[ "$vol_type" = dynamic ] || [ "$vol_type" = static ] || { echo 'UBIFS requires a dynamic or static UBI volume' >&2; exit 1; }
 [ ! -e "/sys/class/block/ubiblock${ubi#ubi}_$index" ] || { echo 'REFUSED: target has a UBI block mapping' >&2; exit 1; }
 case "$name" in *[!a-zA-Z0-9_.-]*|'') echo 'volume name cannot be safely matched to mount aliases' >&2; exit 1;; esac
 if awk -v dev="$volume" -v node="$node" -v alias="$ubi:$name" -v alias_dev="/dev/$ubi:$name" -v block="/dev/ubiblock${ubi#ubi}_$index" '
@@ -61,11 +62,19 @@ magic=$(dd if="$image" bs=4 count=1 2>/dev/null | od -x | awk 'NR==1{print $2 $3
 # own geometry, rather than accepting/rejecting a manufacturer/model name.
 set -- $(dd if="$image" bs=1 skip=32 count=16 2>/dev/null | od -i | awk 'NR==1{for(i=2;i<=NF;i++)print $i}')
 [ "$#" = 4 ] || { echo 'truncated UBIFS superblock' >&2; exit 1; }
-[ "$1" = "$minimum" ] && [ "$2" = "$leb" ] && [ "$3" -gt 0 ] &&
-    [ "$3" -le "$count" ] && [ "$count" -le "$4" ] && [ "$bytes" = $((leb*$3)) ] || {
-    echo 'UBIFS image geometry/volume range differs from current MTD/UBI; regenerate the image from a fresh probe' >&2
-    exit 1
-}
+if [ "$vol_type" = static ]; then
+    [ "$1" = "$minimum" ] && [ "$2" = "$leb" ] && [ "$3" -gt 0 ] &&
+        [ "$3" = "$4" ] && [ "$3" -le "$count" ] && [ "$bytes" = $((leb*$3)) ] || {
+        echo 'static UBI volume requires immutable UBIFS (leb_count == max_leb_count <= reserved_ebs)' >&2
+        exit 1
+    }
+else
+    [ "$1" = "$minimum" ] && [ "$2" = "$leb" ] && [ "$3" -gt 0 ] &&
+        [ "$3" -le "$count" ] && [ "$count" -le "$4" ] && [ "$bytes" = $((leb*$3)) ] || {
+        echo 'UBIFS image geometry/volume range differs from current MTD/UBI; regenerate the image from a fresh probe' >&2
+        exit 1
+    }
+fi
 actual=$(sha256sum "$image" | awk '{print $1}')
 [ "$actual" = "$expected" ] || { echo 'SHA256 mismatch' >&2; exit 1; }
 command -v ubiupdatevol >/dev/null || { echo 'ubiupdatevol missing' >&2; exit 1; }
