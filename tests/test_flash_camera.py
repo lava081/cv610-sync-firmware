@@ -518,7 +518,7 @@ class Guards(unittest.TestCase):
                     if cmd.endswith('/newroot'):
                         mounted[0] = False
                     return ''
-                if '--wait-rescue' in cmd:
+                if '--wait-rescue' in cmd or '--recover' in cmd:
                     return ''
                 if '--status' in cmd:
                     return 'RESCUE\n'

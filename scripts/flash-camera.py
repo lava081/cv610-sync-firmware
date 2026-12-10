@@ -505,7 +505,7 @@ class Installer:
             self._verify_early_rescue(t)
         else:
             RESCUE.inspect(t, self.state['rescue']['busybox_sha256'], require_pid1=True)
-        registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+        registered = t.run('[ ! -c /dev/watchdog ] && [ ! -e /sys/class/misc/watchdog/dev ] && '
                            '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
         if registered != 'absent' and t.run('/sbin/rescue-watchdog --status').strip() != 'RESCUE':
             raise RuntimeError('independent RAM watchdog ownership is not confirmed')
@@ -915,15 +915,18 @@ class Installer:
                 if any(row.split()[1] == '/newroot' for row in mounts.splitlines()):
                     RESCUE.planned_shutdown(t, '/newroot')
                     t.run(': > /run/rescue/hold; rm -f /run/rescue/production-network-ready')
-                    # Stop application & recorder gracefully so watchdog ownership returns
-                    # to rescue-watchdog; never send catchable signals to child linuxrc.
+                    registered = t.run('[ ! -c /dev/watchdog ] && [ ! -e /sys/class/misc/watchdog/dev ] && '
+                                       '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+                    if registered != 'absent':
+                        # --recover sets hold, signals the app owner with SIGTERM,
+                        # and blocks until rescue-watchdog retakes /dev/watchdog.
+                        t.run('/sbin/rescue-watchdog --recover', timeout=15)
+                    # Stop recorder gracefully; never send catchable signals to child linuxrc.
                     t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
                           '[ "$(readlink "$p/root" 2>/dev/null)" = /newroot ] || continue; '
                           'exe=$(readlink "$p/exe" 2>/dev/null || true); '
                           'case "$exe" in */camera_service|*/camera_diagnostics) kill -TERM "$n" 2>/dev/null || true;; esac; '
-                          'done')
-                    registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
-                                       '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
+                          'done; sleep 1')
                     if registered != 'absent':
                         t.run('/sbin/rescue-watchdog --wait-rescue', timeout=15)
                     t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
@@ -931,11 +934,13 @@ class Installer:
                           'kill -KILL "$n" 2>/dev/null || true; done; sleep 1')
                     # Reclaim ~6 MiB of RT media module memory on 40 MiB boards before staging
                     # rootfs.ubifs in tmpfs; keep open_wdt + open_osal active for watchdog feed.
+                    # Must execute inside chroot /newroot so musl dynamic loader is resolvable.
                     t.run('if [ -x /newroot/sbin/rmmod ]; then '
+                          'for pass in 1 2 3; do '
                           'for m in $(awk \'{print $1}\' /proc/modules); do '
                           'case "$m" in open_wdt|open_osal) continue;; '
-                          'open_*) /newroot/sbin/rmmod "$m" 2>/dev/null || true;; esac; '
-                          'done; fi')
+                          'open_*) chroot /newroot /sbin/rmmod "$m" 2>/dev/null || true;; esac; '
+                          'done; done; fi')
                     mounts = t.run('cat /proc/mounts')
                     paths = sorted((row.split()[1] for row in mounts.splitlines()
                                     if row.split()[1] == '/newroot' or row.split()[1].startswith('/newroot/')),
@@ -944,10 +949,10 @@ class Installer:
                         t.run('umount ' + shlex.quote(path))
                     t.run('sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true')
                 else:
-                    registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
+                    registered = t.run('[ ! -c /dev/watchdog ] && [ ! -e /sys/class/misc/watchdog/dev ] && '
                                        '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
                     if registered != 'absent':
-                        t.run('/sbin/rescue-watchdog --wait-rescue', timeout=15)
+                        t.run('/sbin/rescue-watchdog --recover', timeout=15)
                 self.rescue(t, unmounted=True)
             return
         # Factory takeover only. Existing early PID1 upgrades must use their
