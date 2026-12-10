@@ -755,9 +755,11 @@ class Installer:
         atomic_json(bundle.parent / 'receipt.json', receipt)
         with self.connect() as t:
             self.fresh_profile(t)
-            # Add a separate, fixed maintenance alias; do not rename the source
-            # host or rewrite any factory startup/network configuration.
-            t.run('ifconfig eth0:maint ' + MAINTENANCE + ' netmask 255.255.255.0 up')
+            # Add a separate, fixed maintenance alias if not already bound
+            # (e.g. when upgrading an existing RT camera with eth0:rescue);
+            # do not rename the source host or rewrite factory network config.
+            t.run("ifconfig | grep -q 'addr:" + MAINTENANCE.replace('.', r'\.') + " ' || "
+                  'ifconfig eth0:maint ' + MAINTENANCE + ' netmask 255.255.255.0 up')
             RESCUE.stage(t, bundle, receipt)
         self.state['rescue'] = receipt
         self.save()
