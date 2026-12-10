@@ -69,19 +69,6 @@ def digest(path):
     return h.hexdigest()
 
 
-def read_control_token(path):
-    path = Path(path)
-    if path.is_symlink() or not path.is_file() or (path.stat().st_mode & 0o777) != 0o600:
-        raise ValueError('control token must be a private regular file with mode 0600')
-    data = path.read_bytes()
-    if len(data) > 258:
-        raise ValueError('control token exceeds supported size')
-    token = data.rstrip(b'\r\n')
-    if not 32 <= len(token) <= 256 or any(c < 33 or c > 126 for c in token):
-        raise ValueError('invalid control token format')
-    return token + b'\n'
-
-
 def atomic_json(path, value):
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
@@ -416,64 +403,10 @@ class Installer:
                  'accounts_migrated_from_target': False}
         atomic_json(self.work / 'configuration-proof.json', proof)
 
-    def prepare_control_token(self):
-        target = self.work / 'control.token'
-        supplied = getattr(self.args, 'control_token_file', None)
-        if supplied:
-            data = read_control_token(supplied)
-            if target.exists() and read_control_token(target) != data:
-                raise RuntimeError('work directory is already bound to a different control token')
-            if not target.exists():
-                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(data)
-        elif not target.exists():
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(secrets.token_hex(32).encode('ascii') + b'\n')
-        data = read_control_token(target)
-        record = {'host_file': str(target), 'target_file': '/data/config/control.token',
-                  'sha256': hashlib.sha256(data).hexdigest(), 'mode': '0600'}
-        previous = self.state.get('control_token')
-        if previous and previous != record:
-            raise RuntimeError('control token no longer matches its checkpoint')
-        self.state['control_token'] = record
-        self.save()
-        return record
-
-    def provision_control_token(self, t, prefix):
-        record = self.state.get('control_token')
-        if not record:
-            raise RuntimeError('prepare must create an independent runtime control token')
-        data = read_control_token(record['host_file'])
-        if hashlib.sha256(data).hexdigest() != record['sha256']:
-            raise RuntimeError('control token differs from the prepared checkpoint')
-        target = prefix + record['target_file']
-        try:
-            TELNET.upload_bytes(t, data, target + '.tmp')
-            t.run('chmod 600 ' + shlex.quote(target + '.tmp') + '; mv ' +
-                  shlex.quote(target + '.tmp') + ' ' + shlex.quote(target) + '; sync')
-            self.verify_control_token(t, prefix)
-        except Exception:
-            # Shell echo or a transfer failure must never enter the error log.
-            raise RuntimeError('private runtime control token provisioning failed') from None
-
-    def verify_control_token(self, t, prefix=''):
-        record = self.state.get('control_token')
-        if not record:
-            return  # Legacy read-only verification does not provision a key.
-        path = prefix + record['target_file']
-        command = ('test -f ' + shlex.quote(path) + ' && test ! -L ' + shlex.quote(path) +
-                   ' && sha256sum ' + shlex.quote(path) + ' && /bin/busybox ls -ld ' + shlex.quote(path))
-        rows = t.run(command).splitlines()
-        if len(rows) != 2 or rows[0].split()[0] != record['sha256'] or rows[1].split()[0] != '-rw-------':
-            raise RuntimeError('installed runtime control token identity or permissions differ')
-
     def phase_prepare(self):
         self.require('collect')
         if not self.args.image:
             raise ValueError('--image must name the target-specific package directory')
-        self.prepare_control_token()
         image = self.args.image.resolve()
         if not (image / 'manifest.json').is_file():
             if not self.args.kernel_dir and not self.release_dir:
@@ -825,8 +758,6 @@ class Installer:
         t.run('mkdir -p /system; mount -t ubifs ' + self.state['volume'] + ' /system')
         try:
             nonce = self.state.get('provisioning_nonce')
-            if install_nonce:
-                self.provision_control_token(t, '/system')
             if install_nonce and nonce:
                 t.run('umask 077; printf "%s\\n" ' + nonce + ' > /system/data/config/provisioning-id; '
                       'chmod 600 /system/data/config/provisioning-id; sync')
@@ -1011,7 +942,6 @@ class Installer:
                     raise RuntimeError('installed persistent configuration differs from the written package')
             # deploy.json uses 'synchronized'; camera.conf and status use
             # the canonical frame-sync name 'software'. Keep both strict.
-            self.verify_control_token(t)
             configured_mode = t.run('camera_ctl -c /data/config/camera.conf get frame_sync').strip()
             configured_gate = t.run('camera_ctl -c /data/config/camera.conf get frame_sync_gate').strip()
             if (configured_mode != 'software' or configured_gate != '1' or
@@ -1099,7 +1029,6 @@ def main():
     parser.add_argument('--address', default='192.168.50.21', help='new deployment IP, separate from fixed maintenance IP')
     parser.add_argument('--image', type=Path, help='target-specific directory required by prepare/run; package generated if not present')
     parser.add_argument('--work-dir', type=Path, required=True)
-    parser.add_argument('--control-token-file', type=Path, help='explicit private token to retain for this device upgrade; default creates a new independent work-dir token')
     parser.add_argument('--accounts-dir', type=Path, default=ROOT / 'build/early-initramfs/root/etc')
     parser.add_argument('--kernel-dir', type=Path, help='validated RT build for a new package; target FDT audit is automatic')
     parser.add_argument('--release-bundle', type=Path, help='published RT firmware release tarball or unpacked artifacts/cam-*-rt directory')
@@ -1144,8 +1073,6 @@ def main():
         result = {'status': 'verified', 'phase': args.phase, 'state': str(installer.state_path),
                   'deployment_ip': args.address, 'maintenance_ip': MAINTENANCE,
                   'original_firmware_backup': 'none_requested_by_user'}
-        if installer.state.get('control_token'):
-            result['control_token_file'] = installer.state['control_token']['host_file']
         if args.phase in ('run', 'verify'):
             result['installed'] = str(installer.work / 'installed.json')
             installed = json.loads((installer.work / 'installed.json').read_text())

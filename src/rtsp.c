@@ -28,7 +28,7 @@ struct client {
     uint64_t active,last_sr;uint32_t last_ts;uint64_t last_real;
     struct rtsp_server *owner;
 };
-struct rtsp_server {rtsp_control_authorizer authorize;rtsp_control_handler control;rtsp_control_flushed flushed,cancelled;void *control_context;int fd,h265,need_idr;struct client c[MAX_CLIENTS];uint64_t drops;struct transport_stats stats;};
+struct rtsp_server {rtsp_control_handler control;rtsp_control_flushed flushed,cancelled;void *control_context;int fd,h265,need_idr;struct client c[MAX_CLIENTS];uint64_t drops;struct transport_stats stats;};
 static uint32_t random32(void){uint32_t n;if(getrandom(&n,sizeof n,0)!=(ssize_t)sizeof n)n=(uint32_t)(cam_now(CLOCK_MONOTONIC)^getpid());return n;}
 static int random_access_au(const uint8_t *data,size_t size,int h265){
     for(size_t i=0;i+3<size;i++){
@@ -124,11 +124,6 @@ static int request(struct rtsp_server *s,struct client *c,const char *req,const 
         int get=!strcmp(method,"GET_PARAMETER");
         if(get&&!body_length)return reply(c,200,"OK",cseq,NULL,NULL);
         if(header(req,"Content-Type",value,sizeof value)!=1||strcasecmp(value,"text/parameters"))return reply(c,415,"Unsupported Media Type",cseq,NULL,NULL);
-        if(!get){
-            char authorization[264];
-            if(header(req,"Authorization",authorization,sizeof authorization)!=1||strncmp(authorization,"Bearer ",7)||!authorization[7]||strchr(authorization+7,' ')||!s->authorize||!s->authorize(s->control_context,authorization+7))
-                return reply(c,401,"Unauthorized",cseq,"WWW-Authenticate: Bearer realm=\"camera-control\"\r\n",NULL);
-        }
         if(!s->control)return reply(c,501,"Not Implemented",cseq,NULL,NULL);
         for(size_t i=0;i<body_length;i++){
             unsigned char ch=(unsigned char)body[i];
@@ -237,7 +232,5 @@ int rtsp_take_idr_request(struct rtsp_server *s){int value=s->need_idr;s->need_i
 void rtsp_stats(const struct rtsp_server *s,struct transport_stats *stats){*stats=s->stats;}
 
 void rtsp_set_control(struct rtsp_server *s,rtsp_control_handler handler,rtsp_control_flushed flushed,void *context){s->control=handler;s->flushed=flushed;s->control_context=context;}
-
-void rtsp_set_control_authorizer(struct rtsp_server *s,rtsp_control_authorizer authorizer){s->authorize=authorizer;}
 
 void rtsp_set_control_cancel(struct rtsp_server *s,rtsp_control_flushed cancelled){s->cancelled=cancelled;}

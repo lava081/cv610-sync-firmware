@@ -12,21 +12,9 @@ struct service_control {
     struct frame_servo *servo;
     unsigned exposure_budget_us;
     int exposure_fault;
-    int pending_action,last_action,last_result;char token[257];
+    int pending_action,last_action,last_result;
     struct frame_meta *frames;uint64_t *frame_count;unsigned frame_capacity;
 };
-static void service_control_token(struct service_control *s,const char *path){
-    FILE *f=fopen(path,"r");if(!f)return;char value[259];size_t n=fread(value,1,sizeof value,f);int bad=ferror(f);fclose(f);
-    while(n&&(value[n-1]=='\n'||value[n-1]=='\r'))n--;
-    if(bad||n<32||n>256)return;
-    for(size_t i=0;i<n;i++)if((unsigned char)value[i]<33||(unsigned char)value[i]>126)return;
-    memcpy(s->token,value,n);s->token[n]=0;
-}
-static int service_control_authorize(void *opaque,const char *token){
-    struct service_control *s=opaque;size_t a=strlen(s->token),b=strlen(token);unsigned diff=(unsigned)(a^b);
-    for(size_t i=0;i<256;i++){unsigned char x=i<a?(unsigned char)s->token[i]:0,y=i<b?(unsigned char)token[i]:0;diff|=x^y;}
-    return a>=32&&diff==0;
-}
 static int control_append(char *out,size_t cap,size_t *used,const char *format,...){
     if(*used>=cap)return -1;va_list ap;va_start(ap,format);int n=vsnprintf(out+*used,cap-*used,format,ap);va_end(ap);
     if(n<0||(size_t)n>=cap-*used)return -1;*used+=n;return 0;

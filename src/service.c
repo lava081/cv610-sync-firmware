@@ -206,7 +206,7 @@ static void serve_control(int server,const char *json,const struct frame_meta *m
 }
 int main(int argc,char **argv){
     struct rlimit no_core={0,0};if(setrlimit(RLIMIT_CORE,&no_core))perror("W_CORE_LIMIT");
-    const char *config="/etc/camera/camera.conf",*sock=CAM_SOCKET,*fixture=NULL,*deploy=NULL,*diagnostics="/data/config/diagnostics.conf",*control_token="/data/config/control.token";int check=0;
+    const char *config="/etc/camera/camera.conf",*sock=CAM_SOCKET,*fixture=NULL,*deploy=NULL,*diagnostics="/data/config/diagnostics.conf";int check=0;
     for(int i=1;i<argc;i++){
         if(!strcmp(argv[i],"--version")){puts(CAM_VERSION);return 0;}
         else if(!strcmp(argv[i],"--check-config"))check=1;
@@ -214,7 +214,6 @@ int main(int argc,char **argv){
         else if(!strcmp(argv[i],"-s")&&i+1<argc)sock=argv[++i];
         else if(!strcmp(argv[i],"--fixture")&&i+1<argc)fixture=argv[++i];
         else if(!strcmp(argv[i],"--deploy")&&i+1<argc)deploy=argv[++i];
-        else if(!strcmp(argv[i],"--control-token")&&i+1<argc)control_token=argv[++i];
         else if(!strcmp(argv[i],"--diagnostics-config")&&i+1<argc)diagnostics=argv[++i];
         else {fprintf(stderr,"usage: camera_service [-c file] [-s socket] [--check-config|--version]\n");return 2;}
     }
@@ -248,9 +247,7 @@ int main(int argc,char **argv){
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
     struct frame_servo servo;frame_servo_init(&servo,&c);
     struct service_control remote={.active=&c,.config_path=config,.deploy_path=deploy,.boot=boot,.media=media,.frame=&meta,.servo=&servo,.frames=ring.frame,.frame_count=&ring.count,.frame_capacity=META_CAPACITY};
-    service_control_token(&remote,control_token);
     rtsp_set_control(r,service_parameters,service_parameters_flushed,&remote);
-    rtsp_set_control_authorizer(r,service_control_authorize);
     rtsp_set_control_cancel(r,service_parameters_cancelled);
     int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
     if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)watchdog_finish(&watchdog,0);return diagnostic_exit(1);}

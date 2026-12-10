@@ -35,7 +35,6 @@ static int control(void *ctx,const char *method,const char *body,size_t length,c
     if(strcmp(body,"action: restart\r\n")){snprintf(out,capacity,"{\"error\":\"invalid fixture\"}");return 451;}
     snprintf(out,capacity,"{\"accepted\":true}");return 200;
 }
-static int authorize(void *ctx,const char *token){(void)ctx;return !strcmp(token,"fixture-token");}
 static void flushed(void *ctx){(void)ctx;puts("FLUSHED");fflush(stdout);}
 
 int main(int argc,char **argv)
@@ -45,7 +44,7 @@ int main(int argc,char **argv)
     int h265=!strcmp(argv[2],"h265");
     struct rtsp_server *server=rtsp_open(port,h265);
     if(!server)return 1;
-    rtsp_set_control(server,control,flushed,NULL);rtsp_set_control_authorizer(server,authorize);
+    rtsp_set_control(server,control,flushed,NULL);
     int flags=fcntl(STDIN_FILENO,F_GETFL);
     if(flags<0||fcntl(STDIN_FILENO,F_SETFL,flags|O_NONBLOCK)){rtsp_close(server);return 1;}
     puts("READY");fflush(stdout);

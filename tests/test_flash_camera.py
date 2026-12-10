@@ -35,59 +35,6 @@ class Guards(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_runtime_control_tokens_are_private_independent_and_resume_stable(self):
-        first = self.installer.prepare_control_token()
-        path = Path(first['host_file'])
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(len(flash.read_control_token(path)), 65)
-        self.assertEqual(first, self.installer.prepare_control_token())
-        other = flash.Installer(SimpleNamespace(work_dir=self.directory / 'other'))
-        self.assertNotEqual(first['sha256'], other.prepare_control_token()['sha256'])
-        self.assertNotIn(path.read_text().strip(), self.installer.state_path.read_text())
-        path.write_text('z' * 64 + '\n')
-        with self.assertRaisesRegex(RuntimeError, 'checkpoint'):
-            self.installer.prepare_control_token()
-
-    def test_explicit_upgrade_token_is_retained_but_cannot_replace_transaction_key(self):
-        source = self.directory / 'upgrade.token'
-        source.write_text('u' * 64 + '\n');source.chmod(0o600)
-        self.args.control_token_file = source
-        first = self.installer.prepare_control_token()
-        self.assertEqual(Path(first['host_file']).read_bytes(), source.read_bytes())
-        source.write_text('v' * 64 + '\n')
-        with self.assertRaisesRegex(RuntimeError, 'different control token'):
-            self.installer.prepare_control_token()
-        source.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, 'private regular file'):
-            flash.read_control_token(source)
-
-    def test_token_provision_transfer_error_never_exposes_secret(self):
-        record = self.installer.prepare_control_token()
-        secret = Path(record['host_file']).read_text().strip()
-        with patch.object(flash.TELNET, 'upload_bytes', side_effect=RuntimeError(secret)):
-            with self.assertRaisesRegex(RuntimeError, '^private runtime control token provisioning failed$'):
-                self.installer.provision_control_token(SimpleNamespace(), '/system')
-
-    def test_token_provision_and_permissions_are_verified_without_reading_value(self):
-        record = self.installer.prepare_control_token()
-        calls = []
-        class Target:
-            def run(self, command):
-                calls.append(command)
-                if command.startswith('test -f '):
-                    return record['sha256'] + ' file\n-rw------- 1 root root 65 token\n'
-                return ''
-        with patch.object(flash.TELNET, 'upload_bytes') as upload:
-            self.installer.provision_control_token(Target(), '/system')
-            self.assertEqual(upload.call_args.args[2], '/system/data/config/control.token.tmp')
-        self.assertFalse(any('cat ' in command for command in calls))
-        self.assertTrue(any('chmod 600' in command for command in calls))
-        class WrongPermissions:
-            def run(self, command):
-                return record['sha256'] + ' file\n-rw-r--r-- 1 root root 65 token\n'
-        with self.assertRaisesRegex(RuntimeError, 'permissions'):
-            self.installer.verify_control_token(WrongPermissions())
-
     def test_repeated_phase_invalidates_dependents_even_on_failure(self):
         self.installer.state['phases'] = {p: {'status': 'verified'} for p in flash.PHASES}
         def fail():
@@ -550,8 +497,6 @@ class Guards(unittest.TestCase):
         self.assertNotIn('private simulated', output.getvalue())
 
     def test_quiet_run_outputs_only_final_json(self):
-        token_record = self.installer.prepare_control_token()
-        token_value = Path(token_record['host_file']).read_text().strip()
         self.installer.run_all = lambda: print('private phase output')
         (self.installer.work / 'installed.json').write_text(json.dumps({
             'identity': {'boot_id': 'unit-new-boot', 'mac': MAC}, 'kernel': 'unit-kernel', 'realtime': '1',
@@ -566,9 +511,7 @@ class Guards(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(output.getvalue().splitlines()), 1)
         self.assertEqual(json.loads(output.getvalue())['status'], 'verified')
-        self.assertEqual(json.loads(output.getvalue())['control_token_file'], token_record['host_file'])
-        self.assertNotIn(token_value, output.getvalue())
-        self.assertNotIn(token_value, (self.installer.work / 'execution.log').read_text())
+        self.assertNotIn('control_token_file', json.loads(output.getvalue()))
         self.assertIn('private phase output', (self.installer.work / 'execution.log').read_text())
 
     def test_offline_dimensions_use_hashed_config_and_actual_parser_without_unsupported_ctl(self):

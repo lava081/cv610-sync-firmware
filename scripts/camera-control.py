@@ -13,7 +13,7 @@ class ControlError(Exception):
     pass
 
 
-def exchange(url, method, body, timeout=5, token=None):
+def exchange(url, method, body, timeout=5):
     target = urllib.parse.urlsplit(url)
     if target.scheme != 'rtsp' or not target.hostname or target.username or target.password:
         raise ControlError('expected rtsp://host[:port]/live without embedded credentials')
@@ -24,10 +24,6 @@ def exchange(url, method, body, timeout=5, token=None):
         raise ControlError('request exceeds 1024 bytes')
     headers = [f'{method} {url} RTSP/1.0', 'CSeq: 1',
                'Content-Type: text/parameters', f'Content-Length: {len(payload)}']
-    if token:
-        if '\r' in token or '\n' in token:
-            raise ControlError('invalid token')
-        headers.append('Authorization: Bearer ' + token)
     request = ('\r\n'.join(headers) + '\r\n\r\n').encode('ascii') + payload
     with socket.create_connection((target.hostname, target.port or 554), timeout) as sock:
         sock.settimeout(timeout)
@@ -76,7 +72,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('url', help='rtsp://192.168.50.22:554/live')
     parser.add_argument('--timeout', type=float, default=5)
-    parser.add_argument('--token-file', help='private file containing control token (otherwise CAMERA_CONTROL_TOKEN)')
     commands = parser.add_subparsers(dest='command', required=True)
     get = commands.add_parser('get')
     get.add_argument('queries', nargs='*', default=['status', 'config', 'capabilities'])
@@ -108,13 +103,7 @@ def main():
                     raise ControlError('invalid or duplicate field')
                 values[key] = value
             method, body = 'SET_PARAMETER', ''.join(f'{k}: {v}\r\n' for k, v in values.items())
-        token = os.environ.get('CAMERA_CONTROL_TOKEN')
-        if args.token_file:
-            with open(args.token_file, encoding='ascii') as source:
-                token = source.read(257).strip()
-            if len(token) > 256:
-                raise ControlError('token too long')
-        print(json.dumps(exchange(args.url, method, body, args.timeout, token), ensure_ascii=False))
+        print(json.dumps(exchange(args.url, method, body, args.timeout), ensure_ascii=False))
         return 0
     except (ControlError, OSError, ValueError, UnicodeError) as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)

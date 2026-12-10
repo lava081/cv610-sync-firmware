@@ -27,21 +27,15 @@ def run(arch):
         url = f'rtsp://127.0.0.1:{server_port}/live'
         assert control.exchange(url, 'GET_PARAMETER', 'status\r\n') == {'fixture': True}
         assert control.exchange(url, 'GET_PARAMETER', '') == {}
-        for token in (None, 'incorrect'):
-            try:
-                control.exchange(url, 'SET_PARAMETER', 'action: restart\r\n', token=token)
-                raise AssertionError('unauthorized request succeeded')
-            except control.ControlError as exc:
-                assert '401' in str(exc)
         try:
-            control.exchange(url, 'SET_PARAMETER', 'unknown: 1\r\n', token='fixture-token')
+            control.exchange(url, 'SET_PARAMETER', 'unknown: 1\r\n')
             raise AssertionError('invalid request succeeded')
         except control.ControlError as exc:
             assert '451' in str(exc)
         # A partial body must not dispatch the mutation or flush callback.
         with socket.create_connection(('127.0.0.1', server_port), timeout=3) as client:
             body = b'action: restart\r\n'
-            head = f'SET_PARAMETER {url} RTSP/1.0\r\nCSeq: 9\r\nContent-Type: text/parameters\r\nAuthorization: Bearer fixture-token\r\nContent-Length: {len(body)}\r\n\r\n'.encode()
+            head = f'SET_PARAMETER {url} RTSP/1.0\r\nCSeq: 9\r\nContent-Type: text/parameters\r\nContent-Length: {len(body)}\r\n\r\n'.encode()
             client.sendall(head + body[:-1])
             assert not select.select([client, proc.stdout], [], [], .05)[0]
             client.sendall(body[-1:])
@@ -54,7 +48,7 @@ def run(arch):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/camera-control.py'), url, 'get', 'status'], capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {'fixture': True}
-        print(f'{arch}: RTSP control framing/auth/flush/CLI passed')
+        print(f'{arch}: RTSP control framing/flush/CLI passed')
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)

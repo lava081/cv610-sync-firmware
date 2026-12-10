@@ -11,8 +11,6 @@ struct rtsp_server;
  */
 typedef int (*rtsp_control_handler)(void *context,const char *method,const char *body,
                                   size_t length,char *output,size_t capacity);
-typedef int (*rtsp_control_authorizer)(void *context,const char *token);
-void rtsp_set_control_authorizer(struct rtsp_server *server,rtsp_control_authorizer authorizer);
 typedef void (*rtsp_control_flushed)(void *context);
 void rtsp_set_control_cancel(struct rtsp_server *server,rtsp_control_flushed cancelled);
 void rtsp_set_control(struct rtsp_server *server,rtsp_control_handler handler,
