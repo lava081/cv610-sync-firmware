@@ -55,10 +55,10 @@ static int field(struct parser *p,const char *group){
         return -1;
     }
     if(!strcmp(group,"capture")){
-        const char *keys[]={"mode","phase_us","tolerance_us","gate_unsynced","exposure_us","trigger_edge","exposure_level","gain_auto","gain_max_q10","digital_gain_max_q10","isp_gain_max_q10"};
-        const char *settings[]={"frame_sync","frame_phase_us","frame_tolerance_us","frame_sync_gate","exposure_us","external_edge","exposure_level","gain_auto","gain_max_q10","digital_gain_max_q10","isp_gain_max_q10"};
-        unsigned i;for(i=0;i<11;i++)if(!strcmp(key,keys[i]))break;
-        if(i==11||(p->fields&(1U<<(i+6))))return -1;
+        const char *keys[]={"mode","phase_us","tolerance_us","gate_unsynced","exposure_us","trigger_edge","exposure_level","gain_auto","gain_max_q10","digital_gain_max_q10","isp_gain_max_q10","gop"};
+        const char *settings[]={"frame_sync","frame_phase_us","frame_tolerance_us","frame_sync_gate","exposure_us","external_edge","exposure_level","gain_auto","gain_max_q10","digital_gain_max_q10","isp_gain_max_q10","gop"};
+        unsigned i;for(i=0;i<12;i++)if(!strcmp(key,keys[i]))break;
+        if(i==12||(p->fields&(1U<<(i+6))))return -1;
         if((i==4&&(p->fields&(1U<<12)))||(i==6&&(p->fields&(1U<<10))))return -1;
         if(i==0){
             if(string(p,value,sizeof value))return -1;
@@ -112,7 +112,7 @@ int config_patch_deploy(const char *path,const struct cam_config *c,int network)
     char object[1536];int len;
     if(network)len=snprintf(object,sizeof object,"\"network\":{\"interface\":\"%s\",\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\"}",c->interface,c->ip,c->netmask,c->gateway);
     else {char exposure[80];snprintf(exposure,sizeof exposure,"\"%s\":%u",c->exposure_level?"exposure_level":"exposure_us",c->exposure_level?c->exposure_level:c->exposure_us);
-        len=snprintf(object,sizeof object,"\"capture\":{\"mode\":\"%s\",\"phase_us\":%u,\"tolerance_us\":%u,\"gate_unsynced\":%s,%s,\"trigger_edge\":\"%s\",\"gain_auto\":%s,\"gain_max_q10\":%u,\"digital_gain_max_q10\":%u,\"isp_gain_max_q10\":%u}",!strcmp(c->frame_sync,"software")?"synchronized":!strcmp(c->frame_sync,"external")?"external":"free_running",c->frame_phase_us,c->frame_tolerance_us,c->frame_sync_gate?"true":"false",exposure,c->external_edge,c->gain_auto?"true":"false",c->gain_max_q10,c->digital_gain_max_q10,c->isp_gain_max_q10);
+        len=snprintf(object,sizeof object,"\"capture\":{\"mode\":\"%s\",\"phase_us\":%u,\"tolerance_us\":%u,\"gate_unsynced\":%s,%s,\"trigger_edge\":\"%s\",\"gain_auto\":%s,\"gain_max_q10\":%u,\"digital_gain_max_q10\":%u,\"isp_gain_max_q10\":%u,\"gop\":%u}",!strcmp(c->frame_sync,"software")?"synchronized":!strcmp(c->frame_sync,"external")?"external":"free_running",c->frame_phase_us,c->frame_tolerance_us,c->frame_sync_gate?"true":"false",exposure,c->external_edge,c->gain_auto?"true":"false",c->gain_max_q10,c->digital_gain_max_q10,c->isp_gain_max_q10,c->gop);
     }
     if(len<0||(size_t)len>=sizeof object)return -1;
     char output[6144];int size;

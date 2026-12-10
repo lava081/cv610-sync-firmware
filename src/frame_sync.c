@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "camera.h"
+#include <arpa/inet.h>
 #include <string.h>
 
 #define NS_PER_SECOND 1000000000ULL
@@ -195,4 +196,43 @@ void frame_servo_actuator_result(struct frame_servo *s, int result)
         s->good_frames = 0;
         s->state = PHASE_FAULT;
     }
+}
+
+void idr_stagger_init(struct idr_stagger *st, const struct cam_config *c)
+{
+    memset(st, 0, sizeof *st);
+    st->gop = c->gop;
+    st->lead = 1;
+    if (c->gop <= 1)
+        return;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, c->ip, &addr) == 1)
+        st->offset = (unsigned)(ntohl(addr.s_addr) % c->gop);
+}
+
+int idr_stagger_observe(struct idr_stagger *st, uint64_t slot, int sync_valid, int is_idr)
+{
+    if (st->gop <= 1 || !sync_valid)
+        return 0;
+    if (is_idr) {
+        if ((unsigned)(slot % st->gop) == st->offset) {
+            st->aligned = 1;
+            st->attempts = 0;
+            st->pending_req_slot = 0;
+            return 0;
+        }
+        st->aligned = 0;
+        if (st->pending_req_slot && slot > st->pending_req_slot && slot - st->pending_req_slot <= 4) {
+            st->lead = (unsigned)(slot - st->pending_req_slot);
+            st->pending_req_slot = 0;
+        }
+    }
+    if (!st->aligned && st->attempts < 4 && slot >= st->cooldown_slot &&
+        (unsigned)((slot + st->lead) % st->gop) == st->offset) {
+        st->pending_req_slot = slot;
+        st->cooldown_slot = slot + st->gop;
+        st->attempts++;
+        return 1;
+    }
+    return 0;
 }

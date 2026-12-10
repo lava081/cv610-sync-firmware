@@ -209,6 +209,16 @@ static void test_sensor_ceiling(void)
          */
         assert(slow.limits>0 && slow.locked_tail==0);
     }
+    /* At 30 fps the actuator has no faster VTS step. A fast sensor clock can
+     * still be disciplined by dithering 1500/1501-line periods; exercise large
+     * initial phase offsets and the real delayed floor(VTS) actuator model. */
+    for(unsigned delay=1;delay<=3;delay++) {
+        for(int64_t phase=-16000000;phase<=16000000;phase+=32000000) {
+            struct result captured=simulate(30,100,delay,phase);
+            assert(captured.locked_tail==TAIL);
+            assert(captured.maximum_tail_error<=50000);
+        }
+    }
 }
 
 static void test_exposure_ceiling(void)
@@ -230,9 +240,42 @@ static void test_exposure_ceiling(void)
     assert(limit_seen);
 }
 
+static void test_idr_stagger(void)
+{
+    struct cam_config c=config(30);
+    c.gop=15;
+    strcpy(c.ip,"192.168.50.21");
+    struct idr_stagger a,b,d;
+    idr_stagger_init(&a,&c);
+    strcpy(c.ip,"192.168.50.22");
+    idr_stagger_init(&b,&c);
+    strcpy(c.ip,"192.168.50.23");
+    idr_stagger_init(&d,&c);
+    assert(a.offset!=b.offset && b.offset!=d.offset && a.offset!=d.offset);
+    assert((a.offset+1)%15==b.offset && (b.offset+1)%15==d.offset);
+    /* Simulate VENC with 2-frame request lag: self-calibrates and stops requesting once aligned. */
+    uint64_t next_idr=100;
+    unsigned requests=0;
+    for(uint64_t slot=100;slot<220;slot++) {
+        int is_idr=(slot==next_idr);
+        if(is_idr)next_idr=slot+15;
+        if(idr_stagger_observe(&a,slot,1,is_idr)) {
+            requests++;
+            next_idr=slot+2;
+        }
+    }
+    assert(a.aligned && requests==2 && (next_idr%15)==a.offset);
+    /* No further IDR requests once aligned. */
+    for(uint64_t slot=220;slot<280;slot++) {
+        int is_idr=(slot==next_idr);
+        if(is_idr)next_idr=slot+15;
+        assert(!idr_stagger_observe(&a,slot,1,is_idr));
+    }
+}
+
 int main(void)
 {
-    test_grid();test_state_contract();test_pair();test_sensor_ceiling();test_exposure_ceiling();
-    puts("PASS frame synchronization: epoch grid, rollover, state/clock faults, delayed quantized dual-sensor model and capture-rate ceiling (simulation only)");
+    test_grid();test_state_contract();test_pair();test_sensor_ceiling();test_exposure_ceiling();test_idr_stagger();
+    puts("PASS frame synchronization: epoch grid, rollover, state/clock faults, delayed quantized dual-sensor model, capture-rate ceiling and IDR stagger (simulation only)");
     return 0;
 }

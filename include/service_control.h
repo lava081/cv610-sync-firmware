@@ -29,7 +29,7 @@ static int control_config_json(char *out,size_t cap,const struct cam_config *c){
 }
 static int control_authority(const char *key){
     if(!strcmp(key,"interface")||!strcmp(key,"ip")||!strcmp(key,"netmask")||!strcmp(key,"gateway"))return 2;
-    if(!strcmp(key,"frame_sync")||!strcmp(key,"frame_phase_us")||!strcmp(key,"frame_tolerance_us")||!strcmp(key,"frame_sync_gate")||!strcmp(key,"external_edge")||!strcmp(key,"exposure_level")||!strcmp(key,"exposure_us")||!strcmp(key,"gain_auto")||!strcmp(key,"gain_max_q10")||!strcmp(key,"digital_gain_max_q10")||!strcmp(key,"isp_gain_max_q10"))return 1;
+    if(!strcmp(key,"frame_sync")||!strcmp(key,"frame_phase_us")||!strcmp(key,"frame_tolerance_us")||!strcmp(key,"frame_sync_gate")||!strcmp(key,"external_edge")||!strcmp(key,"exposure_level")||!strcmp(key,"exposure_us")||!strcmp(key,"gain_auto")||!strcmp(key,"gain_max_q10")||!strcmp(key,"digital_gain_max_q10")||!strcmp(key,"isp_gain_max_q10")||!strcmp(key,"gop"))return 1;
     return 0;
 }
 static int control_resolved(struct service_control *s,struct cam_config *c){

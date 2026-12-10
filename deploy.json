@@ -19,6 +19,7 @@
     "gain_auto": true,
     "gain_max_q10": 16384,
     "digital_gain_max_q10": 1024,
-    "isp_gain_max_q10": 2048
+    "isp_gain_max_q10": 2048,
+    "gop": 15
   }
 }

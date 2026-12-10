@@ -249,7 +249,7 @@ def apply_deploy_to_config(config_path, deploy_path):
             'gate_unsynced': 'frame_sync_gate', 'exposure_us': 'exposure_us', 'trigger_edge': 'external_edge',
             'exposure_level': 'exposure_level', 'gain_auto': 'gain_auto',
             'gain_max_q10': 'gain_max_q10', 'digital_gain_max_q10': 'digital_gain_max_q10',
-            'isp_gain_max_q10': 'isp_gain_max_q10',
+            'isp_gain_max_q10': 'isp_gain_max_q10', 'gop': 'gop',
         }
         if not isinstance(capture, dict) or 'mode' not in capture or not set(capture).issubset(capture_map):
             raise ValueError('invalid deploy.json capture group')

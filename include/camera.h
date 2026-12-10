@@ -65,6 +65,13 @@ void frame_servo_clock(struct frame_servo *s, const struct clock_model *clock);
 int frame_servo_observe(struct frame_servo *s, uint64_t utc_ns, int correlated,
                         const struct clock_model *clock, struct frame_grid *grid);
 void frame_servo_actuator_result(struct frame_servo *s, int result);
+struct idr_stagger {
+    unsigned gop, offset, lead, attempts;
+    int aligned;
+    uint64_t pending_req_slot, cooldown_slot;
+};
+void idr_stagger_init(struct idr_stagger *st, const struct cam_config *c);
+int idr_stagger_observe(struct idr_stagger *st, uint64_t slot, int sync_valid, int is_idr);
 struct frame_meta {
     uint64_t seq, raw_pts, capture_ns, monotonic_ns, encode_ns, send_ns;
     uint64_t uncertainty;

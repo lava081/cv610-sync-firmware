@@ -246,6 +246,7 @@ int main(int argc,char **argv){
     int wd=watchdog.fd;if(wd>=0)flight_watchdog_result(0);
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
     struct frame_servo servo;frame_servo_init(&servo,&c);
+    struct idr_stagger stagger;idr_stagger_init(&stagger,&c);
     struct service_control remote={.active=&c,.config_path=config,.deploy_path=deploy,.boot=boot,.media=media,.frame=&meta,.servo=&servo,.frames=ring.frame,.frame_count=&ring.count,.frame_capacity=META_CAPACITY};
     rtsp_set_control(r,service_parameters,service_parameters_flushed,&remote);
     rtsp_set_control_cancel(r,service_parameters_cancelled);
@@ -342,11 +343,15 @@ int main(int argc,char **argv){
                 meta.sync=clock.state;meta.valid=0;meta.uncertainty=UINT64_MAX;
                 if(!reference.active){frame_servo_clock(&servo,&clock);meta.frame_phase=servo.state;meta.frame_sync_valid=0;}
             }
+            int is_idr=random_access_frame(&frame,!strcmp(c.codec,"h265"));
             int allow=!strcmp(c.frame_sync,"off")||!c.frame_sync_gate||meta.frame_sync_valid;
-            if(allow&&!gate_open){await_idr=1;media_command(media,"idr");}
+            if(allow&&!gate_open){await_idr=1;idr_stagger_init(&stagger,&c);media_command(media,"idr");}
             gate_open=allow;
-            if(allow&&await_idr&&random_access_frame(&frame,!strcmp(c.codec,"h265")))await_idr=0;
-            if(allow&&!await_idr){flight_record(FR_RTSP_PUSH,FR_ENTER,0);rtsp_frame(r,frame.data,frame.size,meta.rtp_ts,cam_now(CLOCK_REALTIME));flight_record(FR_RTSP_PUSH,FR_EXIT,0);meta.send_ns=cam_now(CLOCK_MONOTONIC);}
+            if(allow&&await_idr&&is_idr)await_idr=0;
+            if(allow&&!await_idr){
+                flight_record(FR_RTSP_PUSH,FR_ENTER,0);rtsp_frame(r,frame.data,frame.size,meta.rtp_ts,cam_now(CLOCK_REALTIME));flight_record(FR_RTSP_PUSH,FR_EXIT,0);meta.send_ns=cam_now(CLOCK_MONOTONIC);
+                if(idr_stagger_observe(&stagger,slot,meta.frame_sync_valid,is_idr))media_command(media,"idr");
+            }
             media_release(media);last=now;
             ring.frame[ring.count++%META_CAPACITY]=meta;
         }
