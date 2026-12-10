@@ -691,8 +691,9 @@ class Installer:
                 raise RuntimeError('package runtime configuration source hash differs: ' + name)
         settings = dict(line.split('=', 1) for line in (runtime_root / 'config/camera.conf').read_text().splitlines()
                         if '=' in line and not line.startswith('#'))
+        expected_id = self.state.get('device_id') or ('cv610-' + self.state['identity']['mac'].replace(':', ''))
         for key, value in {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps,
-                           'device_id': 'cv610-' + self.state['identity']['mac'].replace(':', '')}.items():
+                           'device_id': expected_id}.items():
             if settings.get(key) != str(value):
                 raise RuntimeError('package runtime profile differs: ' + key)
         deploy = json.loads((runtime_root / 'config/deploy.json').read_text())
@@ -928,12 +929,20 @@ class Installer:
                     t.run('for p in /proc/[0-9]*; do n=${p##*/}; [ "$n" != 1 ] || continue; '
                           '[ "$(readlink "$p/root" 2>/dev/null)" = /newroot ] || continue; '
                           'kill -KILL "$n" 2>/dev/null || true; done; sleep 1')
+                    # Reclaim ~6 MiB of RT media module memory on 40 MiB boards before staging
+                    # rootfs.ubifs in tmpfs; keep open_wdt + open_osal active for watchdog feed.
+                    t.run('if [ -x /newroot/sbin/rmmod ]; then '
+                          'for m in $(awk \'{print $1}\' /proc/modules); do '
+                          'case "$m" in open_wdt|open_osal) continue;; '
+                          'open_*) /newroot/sbin/rmmod "$m" 2>/dev/null || true;; esac; '
+                          'done; fi')
                     mounts = t.run('cat /proc/mounts')
                     paths = sorted((row.split()[1] for row in mounts.splitlines()
                                     if row.split()[1] == '/newroot' or row.split()[1].startswith('/newroot/')),
                                    key=len, reverse=True)
                     for path in paths:
                         t.run('umount ' + shlex.quote(path))
+                    t.run('sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true')
                 else:
                     registered = t.run('[ ! -e /sys/class/misc/watchdog/dev ] && '
                                        '[ ! -e /sys/class/watchdog/watchdog0/dev ] && echo absent || echo registered').strip()
