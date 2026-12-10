@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -24,12 +25,35 @@ import tarfile
 import time
 
 from flash_geometry import (PROBE_COMMAND, parse_probe, geometry_from_probe,
-                            validate_volume_image, refuse_mounted_volume)
+                            ubifs_geometry, validate_volume_image, refuse_mounted_volume)
 
 ROOT = Path(__file__).resolve().parents[1]
 MAINTENANCE = '192.168.1.168'
 PHASES = ('probe', 'collect', 'prepare', 'stage', 'handoff', 'rootfs', 'kernel', 'reboot', 'verify')
 RAM = '/run/camera-flash'
+STATIC_ROOTFS_TEMPLATE_MIB = 32
+
+
+def select_ubi_layout(profile):
+    if 'flash_profile' in profile:
+        profile = profile['flash_profile']
+    volumes = profile.get('ubi_volumes', [])
+    if len(volumes) == 2:
+        rootfs = [v for v in volumes if v['name'] == 'rootfs' and v['type'] == 'static']
+        data = [v for v in volumes if v['name'] == 'data' and v['type'] == 'dynamic']
+        if len(rootfs) == 1 and len(data) == 1:
+            r_ubi = rootfs[0]['device'].split('_')[0]
+            d_ubi = data[0]['device'].split('_')[0]
+            if r_ubi == d_ubi:
+                return {'layout': 'split_ro_rw', 'ubi_device': r_ubi,
+                        'volume': '/dev/' + rootfs[0]['device'],
+                        'data_volume': '/dev/' + data[0]['device']}
+    dyn = [v for v in volumes if v['type'] == 'dynamic']
+    if len(volumes) == 1 and len(dyn) == 1:
+        ubi = dyn[0]['device'].split('_')[0]
+        return {'layout': 'single_dynamic', 'ubi_device': ubi,
+                'volume': '/dev/' + dyn[0]['device'], 'data_volume': None}
+    raise RuntimeError('expected one legacy dynamic root UBI volume or static rootfs + dynamic data UBI volumes')
 
 
 class KernelMismatch(RuntimeError):
@@ -333,6 +357,14 @@ class Installer:
         self.rescue_busybox = None
         self.release_dir = self._init_release_bundle() if getattr(args, 'release_bundle', None) else None
 
+    def mtd_helper_path(self):
+        explicit = getattr(self.args, 'mtd_helper', None)
+        if explicit is not None:
+            return Path(explicit)
+        if self.release_dir and (self.release_dir / 'tools/mtd-preflight').is_file():
+            return self.release_dir / 'tools/mtd-preflight'
+        return ROOT / 'build/arm/mtd-preflight'
+
     def _init_release_bundle(self):
         bundle = Path(self.args.release_bundle).resolve()
         if bundle.is_file():
@@ -345,7 +377,9 @@ class Installer:
                 unpacked.mkdir(parents=True, exist_ok=True, mode=0o700)
                 subprocess.run(
                     ['tar', '-xzf', str(bundle), '-C', str(unpacked),
-                     '--exclude=*/legal-info/*', '--exclude=*/debug-symbols/*'],
+                     '--exclude=*/legal-info/*', '--exclude=*/debug-symbols/*',
+                     '--exclude=*/rootfs.tar.gz', '--exclude=*/rootfs.ubi',
+                     '--exclude=*/rootfs.nand.jffs2', '--exclude=*/project-source.tar.gz'],
                     check=True, stdout=sys.stdout, stderr=sys.stdout)
                 atomic_json(marker, source_info)
             search_root = unpacked
@@ -354,14 +388,21 @@ class Installer:
         else:
             raise ValueError('release bundle path does not exist: ' + str(bundle))
         candidates = [search_root] + sorted(search_root.glob('artifacts/cam-*-rt'))
-        rel_dir = next((p for p in candidates if (p / 'manifest.json').is_file() and (p / 'rootfs.tar.gz').is_file()), None)
+        rel_dir = next((p for p in candidates if (p / 'manifest.json').is_file() and
+                        (p / 'rootfs.ubifs').is_file() and (p / 'kernel-reference.uImage').is_file()), None)
         if rel_dir is None:
-            raise ValueError('release bundle missing artifacts/cam-*-rt with manifest.json and rootfs.tar.gz')
+            raise ValueError('release bundle missing artifacts/cam-*-rt with manifest.json, rootfs.ubifs and kernel-reference.uImage')
+        rel_manifest = json.loads((rel_dir / 'manifest.json').read_text())
+        flash_meta = rel_manifest.get('flash', {})
+        if flash_meta.get('rootfs_volume_type') != 'static' or not flash_meta.get('separate_data_volume'):
+            raise ValueError('release bundle must provide a static read-only rootfs.ubifs with separate data volume')
         cpio_path = rel_dir / 'early-rescue/initramfs.cpio'
         if not cpio_path.is_file():
             raise ValueError('release bundle missing early-rescue/initramfs.cpio')
         rescue_dir = self.work / 'release-rescue'
-        if not (rescue_dir / 'bin/busybox').is_file():
+        rescue_marker = rescue_dir / '.source.json'
+        cpio_source = {'cpio_sha256': digest(cpio_path)}
+        if not (rescue_dir / 'bin/busybox').is_file() or not rescue_marker.is_file() or json.loads(rescue_marker.read_text()) != cpio_source:
             if rescue_dir.exists():
                 shutil.rmtree(rescue_dir)
             rescue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -372,49 +413,38 @@ class Installer:
                     stdin=stream, cwd=str(rescue_dir), check=True)
             for name in ('passwd', 'shadow', 'group'):
                 (rescue_dir / 'etc' / name).chmod(0o600)
+            atomic_json(rescue_marker, cpio_source)
         self.args.accounts_dir = rescue_dir / 'etc'
         self.args.watchdog_binary = rescue_dir / 'sbin/rescue-watchdog'
         self.rescue_busybox = rescue_dir / 'bin/busybox'
         return rel_dir
 
-    def _package_from_release(self, image, runtime, target_record, audit_file):
+    def _prepare_from_release(self, image, runtime, target_record, audit_file):
         rel_manifest = json.loads((self.release_dir / 'manifest.json').read_text())
-        geom = geometry_from_probe(self.state['flash_profile'])
-        volumes = [v for v in self.state['flash_profile']['ubi_volumes'] if '/dev/' + v['device'] == self.state['volume']]
-        max_lebs = volumes[0]['reserved_ebs']
+        for name in ('rootfs.ubifs', 'kernel-reference.uImage'):
+            expected = rel_manifest['artifacts'][name]
+            src = self.release_dir / name
+            if digest(src) != expected['sha256'] or src.stat().st_size != expected['size']:
+                raise RuntimeError('release bundle artifact integrity mismatch: ' + name)
+        accounts = {name: digest(self.args.accounts_dir / name) for name in ('passwd', 'shadow', 'group')}
+        rel_accounts = rel_manifest.get('factory_preservation', {}).get('account_sha256')
+        if rel_accounts and rel_accounts != accounts:
+            raise RuntimeError('release bundle rootfs accounts differ from early-initramfs accounts')
+        if image.exists():
+            shutil.rmtree(image)
         image.mkdir(parents=True, exist_ok=True, mode=0o700)
-        stage = self.work / 'release-stage'
-        if stage.exists():
-            shutil.rmtree(stage)
-        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
-        s10_override = ROOT / 'board/hi3516cv610/overlay/etc/init.d/S10network'
-        script = '\n'.join([
-            'set -eu',
-            f'tar -xzf {shlex.quote(str(self.release_dir / "rootfs.tar.gz"))} -C {shlex.quote(str(stage))}',
-            f'rm -rf {shlex.quote(str(stage / "etc/ws73"))} {shlex.quote(str(stage / "etc/wireless"))}',
-            f'for d in etc/ws73 etc/wireless; do if [ -d {shlex.quote(str(self.work / "factory-config"))}/"$d" ]; then mkdir -p {shlex.quote(str(stage))}/"$d"; cp -a {shlex.quote(str(self.work / "factory-config"))}/"$d"/. {shlex.quote(str(stage))}/"$d"/; fi; done',
-            f'if [ -f {shlex.quote(str(s10_override))} ]; then cp {shlex.quote(str(s10_override))} {shlex.quote(str(stage / "etc/init.d/S10network"))}; chmod 755 {shlex.quote(str(stage / "etc/init.d/S10network"))}; fi',
-            f'mkdir -p {shlex.quote(str(stage / "data/config"))}',
-            f'cp {shlex.quote(str(runtime / "camera.conf"))} {shlex.quote(str(stage / "data/config/camera.conf"))}',
-            f'cp {shlex.quote(str(runtime / "deploy.json"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
-            f'chmod 600 {shlex.quote(str(stage / "data/config/camera.conf"))} {shlex.quote(str(stage / "data/config/deploy.json"))}',
-            f'mkfs.ubifs -r {shlex.quote(str(stage))} -o {shlex.quote(str(image / "rootfs.ubifs"))} '
-            f'-m {geom["min_io_bytes"]} -e {geom["ubi_leb_bytes"]} -c {max_lebs} -x lzo',
-        ])
-        subprocess.run(['fakeroot', 'sh', '-c', script], check=True, stdout=sys.stdout, stderr=sys.stdout)
-        shutil.rmtree(stage)
-        for name in ('kernel-reference.uImage', 'board-fit-identity.json'):
+        for name in ('rootfs.ubifs', 'kernel-reference.uImage', 'board-fit-identity.json'):
             shutil.copy2(self.release_dir / name, image / name)
         shutil.copy2(audit_file, image / 'dt-semantic-audit.json')
         shutil.copy2(target_record, image / 'target-kernel-identity.json')
         from factory_preserve import inventory
         rows = inventory(self.work / 'factory-config')
         inventory_sha = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        accounts = {name: digest(self.args.accounts_dir / name) for name in ('passwd', 'shadow', 'group')}
         manifest = {
             'format': 1,
             'variant': 'rt',
             'bootloader_image_included': False,
+            'flash': rel_manifest['flash'],
             'source_release_manifest_sha256': digest(self.release_dir / 'manifest.json'),
             'rt_media': rel_manifest['rt_media'],
             'debug_symbols': rel_manifest['debug_symbols'],
@@ -511,9 +541,13 @@ class Installer:
             raise RuntimeError('independent RAM watchdog ownership is not confirmed')
         profile = self.fresh_profile(t)
         if unmounted:
-            volume = self.state['volume']
-            target = next(v for v in profile['ubi_volumes'] if '/dev/' + v['device'] == volume)
-            refuse_mounted_volume(volume, target['name'], t.run('cat /proc/mounts'), t.run('cat /proc/cmdline'))
+            mounts, cmdline = t.run('cat /proc/mounts'), t.run('cat /proc/cmdline')
+            for vol_key in ('volume', 'data_volume'):
+                volume = self.state.get(vol_key)
+                if not volume:
+                    continue
+                target = next(v for v in profile['ubi_volumes'] if '/dev/' + v['device'] == volume)
+                refuse_mounted_volume(volume, target['name'], mounts, cmdline)
         return profile
 
     def phase_probe(self):
@@ -533,9 +567,7 @@ class Installer:
             actual = identity(t)
             profile = parse_probe(t.run(PROBE_COMMAND))
             geometry_from_probe(profile)
-            volumes = [v for v in profile['ubi_volumes'] if v['type'] == 'dynamic']
-            if len(volumes) != 1:
-                raise RuntimeError('one unambiguous dynamic root UBI volume is required')
+            layout = select_ubi_layout(profile)
             if 'identity' in self.state:
                 checked_identity(self.state['identity'], actual, True)
                 # A new probe invalidates destructive checkpoints, never authorizes
@@ -544,7 +576,9 @@ class Installer:
             target_mode = t.run('[ -e /proc/1/root/sbin/real-root-supervise ] && '
                                 '[ -e /proc/1/root/run/rescue/active ] && echo early_root || echo factory').strip()
             self.state.update(identity=actual, flash_profile=profile,
-                              volume='/dev/' + volumes[0]['device'],
+                              ubi_layout=layout['layout'],
+                              volume=layout['volume'],
+                              data_volume=layout['data_volume'],
                               target_mode=target_mode)
             self.state.pop('device_id', None)
             self.state['probe'] = {
@@ -556,7 +590,7 @@ class Installer:
             atomic_json(self.work / 'probe.json', {'flash_profile': profile, **self.state['probe'], 'identity': actual})
 
     def fetch_file(self, t, remote, destination, maximum):
-        if not re.fullmatch(r'/(?:etc/ws73|etc/wireless)(?:/[A-Za-z0-9_.+-]+)+', remote):
+        if not re.fullmatch(r'/(?:data/factory/)?etc/(?:ws73|wireless)(?:/[A-Za-z0-9_.+-]+)+', remote):
             raise ValueError('configuration path is outside the migration allowlist')
         # Refuse symlink traversal on the device as well as when storing locally.
         parents = list(Path(remote).parents)[:-1]
@@ -568,14 +602,17 @@ class Installer:
         payload = base64.b64decode(''.join(encoded.split()), validate=True)
         if len(payload) > maximum or hashlib.sha256(payload).hexdigest() != first.split()[0]:
             raise RuntimeError('configuration transfer hash/size mismatch')
+        canonical = remote.lstrip('/').removeprefix('data/factory/')
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination.write_bytes(payload)
         destination.chmod(0o600)
-        return {'path': remote.lstrip('/'), 'size': len(payload), 'sha256': first.split()[0]}
+        return {'path': canonical, 'size': len(payload), 'sha256': first.split()[0]}
 
     def phase_collect(self):
         self.require('probe')
         config = self.work / 'factory-config'
+        if config.exists():
+            shutil.rmtree(config)
         config.mkdir(mode=0o700, exist_ok=True)
         with self.connect() as t:
             self.fresh_profile(t)
@@ -586,13 +623,19 @@ class Installer:
                 if _CAM_STR_VALIDATORS['device_id'](existing_id):
                     self.state['device_id'] = existing_id
                     self.save()
-            names = t.run('for d in /etc/ws73 /etc/wireless; do '
-                          '[ ! -d "$d" ] || find "$d" -type f; done; true').splitlines()
+            names = t.run(
+                'for sub in ws73 wireless; do '
+                'if [ -d "/data/factory/etc/$sub" ] && [ ! -L "/data/factory/etc/$sub" ]; then d="/data/factory/etc/$sub"; '
+                'elif [ -d "/etc/$sub" ] && [ ! -L "/etc/$sub" ]; then d="/etc/$sub"; '
+                'else continue; fi; '
+                'find "$d" -type f; done; true'
+            ).splitlines()
             if len(names) > 256:
                 raise RuntimeError('configuration file count exceeds migration bound')
             records, total = [], 0
             for name in names:
-                record = self.fetch_file(t, name, config / name.lstrip('/'), 1048576)
+                canonical = name.lstrip('/').removeprefix('data/factory/')
+                record = self.fetch_file(t, name, config / canonical, 1048576)
                 total += record['size']
                 if total > 8 * 1024 * 1024:
                     raise RuntimeError('configuration migration exceeds 8 MiB bound')
@@ -616,8 +659,14 @@ class Installer:
     def phase_prepare(self):
         self.require('collect')
         if not self.args.image:
-            raise ValueError('--image must name the target-specific package directory')
+            if self.release_dir:
+                self.args.image = self.work / 'prepared-image'
+            else:
+                raise ValueError('--image must name the target-specific package directory')
         image = self.args.image.resolve()
+        if self.release_dir and not getattr(self.args, 'configuration_record', None) and not getattr(self.args, 'runtime_data_root', None):
+            if image.exists() and (image / 'manifest.json').is_file():
+                shutil.rmtree(image)
         if not (image / 'manifest.json').is_file():
             if not self.args.kernel_dir and not self.release_dir:
                 raise ValueError('building a target package requires --kernel-dir or --release-bundle')
@@ -656,7 +705,7 @@ class Installer:
             # stable across startup without requiring a host-built camera_ctl.
             apply_deploy_to_config(runtime / 'camera.conf', runtime / 'deploy.json')
             if self.release_dir:
-                self._package_from_release(image, runtime, target_record, audit_file)
+                self._prepare_from_release(image, runtime, target_record, audit_file)
             else:
                 command = [sys.executable, str(ROOT / 'scripts/package-firmware.py'),
                            '--factory-config-dir', str(self.work / 'factory-config'),
@@ -704,7 +753,26 @@ class Installer:
             entry = manifest['artifacts'][name]
             if digest(image / name) != entry['sha256'] or (image / name).stat().st_size != entry['size']:
                 raise RuntimeError('package artifact integrity mismatch: ' + name)
-        validate_volume_image((image / 'rootfs.ubifs').read_bytes(), self.state['flash_profile'], self.state['volume'])
+        rootfs_bytes = (image / 'rootfs.ubifs').read_bytes()
+        if manifest.get('flash', {}).get('separate_data_volume') and self.state.get('ubi_layout') != 'split_ro_rw':
+            geom = geometry_from_probe(self.state['flash_profile'])
+            leb = geom['ubi_leb_bytes']
+            rootfs_mib = manifest['flash'].get('ubi_volume_template_mib', STATIC_ROOTFS_TEMPLATE_MIB)
+            rootfs_lebs = (rootfs_mib * 1024 * 1024) // leb
+            legacy_vol = self.state['flash_profile']['ubi_volumes'][0]
+            if legacy_vol['reserved_ebs'] < rootfs_lebs + 64:
+                raise RuntimeError('insufficient UBI LEBs for static rootfs plus writable data volume')
+            ubi_dev = legacy_vol['device'].split('_')[0]
+            planned_profile = {
+                **self.state['flash_profile'],
+                'ubi_volumes': [{
+                    'device': ubi_dev + '_0', 'leb_size': leb, 'reserved_ebs': rootfs_lebs,
+                    'data_bytes': 0, 'type': 'static', 'name': 'rootfs', 'block_mapped': False,
+                }],
+            }
+            validate_volume_image(rootfs_bytes, planned_profile, '/dev/' + ubi_dev + '_0')
+        else:
+            validate_volume_image(rootfs_bytes, self.state['flash_profile'], self.state['volume'])
         # Runtime FDT may differ only in audited properties; require the matched
         # target build receipt to explicitly identify the collected DT source.
         board = json.loads((image / 'board-fit-identity.json').read_text())
@@ -1029,31 +1097,177 @@ class Installer:
         if free < payload_bytes + 262144:
             raise RuntimeError('independent image tmpfs is too small or contains stale files; inspect it before retrying')
 
+    def _ensure_split_ubi_volumes(self, t, profile, manifest):
+        layout = select_ubi_layout(profile)
+        if layout['layout'] == 'split_ro_rw':
+            return profile
+        old_vol = profile['ubi_volumes'][0]
+        ubi_name, old_idx = old_vol['device'].split('_')
+        ubi_dev = '/dev/' + ubi_name
+        leb = old_vol['leb_size']
+        rootfs_mib = manifest.get('flash', {}).get('ubi_volume_template_mib', STATIC_ROOTFS_TEMPLATE_MIB)
+        rootfs_lebs = (rootfs_mib * 1024 * 1024) // leb
+        if old_vol['reserved_ebs'] < rootfs_lebs + 64:
+            raise RuntimeError('insufficient UBI LEBs for static rootfs plus writable data volume')
+        rootfs_bytes = rootfs_lebs * leb
+        has_native = t.run('command -v ubimkvol >/dev/null 2>&1 && command -v ubirmvol >/dev/null 2>&1 && echo yes || echo no').strip() == 'yes'
+        prefix = ''
+        uploaded_bb = False
+        if not has_native:
+            bb = self.rescue_busybox or (ROOT / 'build/rescue-busybox/busybox')
+            if not bb or not Path(bb).is_file():
+                raise RuntimeError('target rescue lacks ubimkvol/ubirmvol and no rescue BusyBox helper is available')
+            bb = Path(bb)
+            self.staging(t, bb.stat().st_size + 262144)
+            TELNET.upload_bytes(t, bb.read_bytes(), RAM + '/ubi-busybox')
+            t.run('chmod 700 ' + RAM + '/ubi-busybox')
+            if t.run(RAM + '/ubi-busybox --list | grep -qx ubimkvol && ' +
+                     RAM + '/ubi-busybox --list | grep -qx ubirmvol && echo ok || echo bad').strip() != 'ok':
+                raise RuntimeError('uploaded rescue BusyBox helper lacks ubimkvol/ubirmvol')
+            prefix = RAM + '/ubi-busybox '
+            uploaded_bb = True
+        try:
+            t.run(
+                f'set -e; '
+                f'{prefix}ubirmvol -n {int(old_idx)} {shlex.quote(ubi_dev)}; '
+                f'{prefix}ubimkvol -n 0 -t static -N rootfs -s {rootfs_bytes} {shlex.quote(ubi_dev)}; '
+                f'{prefix}ubimkvol -n 1 -t dynamic -N data -m {shlex.quote(ubi_dev)}; '
+                f'mdev -s 2>/dev/null || true; '
+                f'[ -c /dev/{ubi_name}_0 ] && [ -c /dev/{ubi_name}_1 ]',
+                timeout=60,
+            )
+        finally:
+            if uploaded_bb:
+                t.run('rm -f ' + RAM + '/ubi-busybox')
+        new_profile = parse_probe(t.run(PROBE_COMMAND))
+        if (geometry_from_probe(new_profile) != geometry_from_probe(self.state['flash_profile']) or
+                new_profile['mtd'] != self.state['flash_profile']['mtd']):
+            raise RuntimeError('target MTD/UBI geometry changed unexpectedly during UBI volume split')
+        new_layout = select_ubi_layout(new_profile)
+        if new_layout['layout'] != 'split_ro_rw':
+            raise RuntimeError('failed to verify split static rootfs + dynamic data UBI volumes')
+        self.state.update(flash_profile=new_profile, ubi_layout='split_ro_rw',
+                          volume=new_layout['volume'], data_volume=new_layout['data_volume'])
+        self.save()
+        return new_profile
+
+    def _build_data_seed_archive(self):
+        runtime_root = self.args.runtime_data_root or (self.work / 'runtime')
+        factory_root = self.work / 'factory-config'
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as archive:
+            def add_dir(rel_path, mode):
+                info = tarfile.TarInfo(name=rel_path)
+                info.type = tarfile.DIRTYPE
+                info.mode = mode
+                info.uid = info.gid = 0
+                info.uname = info.gname = 'root'
+                info.mtime = 0
+                archive.addfile(info)
+
+            def add_file(rel_path, src_path, mode=0o600):
+                payload = src_path.read_bytes()
+                info = tarfile.TarInfo(name=rel_path)
+                info.size = len(payload)
+                info.mode = mode
+                info.uid = info.gid = 0
+                info.uname = info.gname = 'root'
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(payload))
+
+            add_dir('config', 0o700)
+            for name in ('camera.conf', 'deploy.json'):
+                add_file('config/' + name, runtime_root / 'config' / name, 0o600)
+            add_dir('factory', 0o755)
+            add_dir('factory/etc', 0o755)
+            seen_dirs = {'config', 'factory', 'factory/etc'}
+            if factory_root.is_dir():
+                for path in sorted(factory_root.rglob('*')):
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    rel = ('factory/' + path.relative_to(factory_root).as_posix())
+                    parts = rel.split('/')
+                    for idx in range(1, len(parts)):
+                        parent = '/'.join(parts[:idx])
+                        if parent not in seen_dirs:
+                            add_dir(parent, 0o755)
+                            seen_dirs.add(parent)
+                    add_file(rel, path, 0o600)
+        return buf.getvalue()
+
     def phase_rootfs(self):
         self.require('handoff')
         image = self.images() / 'rootfs.ubifs'
+        manifest = json.loads((image.parent / 'manifest.json').read_text())
+        separate_data = bool(manifest.get('flash', {}).get('separate_data_volume'))
         with self.connect('rescue') as t:
             profile = self.rescue(t, unmounted=True)
-            validate_volume_image(image.read_bytes(), profile, self.state['volume'])
-            self.staging(t, image.stat().st_size)
-            TELNET.upload_bytes(t, image.read_bytes(), RAM + '/rootfs.ubifs')
-            TELNET.upload_bytes(t, (ROOT / 'scripts/telnet-flash-rootfs.sh').read_bytes(), RAM + '/flash-rootfs.sh')
-            base = 'sh ' + RAM + '/flash-rootfs.sh ' + RAM + '/rootfs.ubifs ' + self.state['volume'] + ' ' + digest(image)
-            self.rescue(t, unmounted=True)
-            t.run(base, timeout=30)
-            t.run(base + ' --write', timeout=180)
-            t.run('rm ' + RAM + '/rootfs.ubifs')
+            if separate_data:
+                profile = self._ensure_split_ubi_volumes(t, profile, manifest)
+                self.rescue(t, unmounted=True)
+            image_bytes = image.read_bytes()
+            image_sha = hashlib.sha256(image_bytes).hexdigest()
+            _, target_vol, img_geom = validate_volume_image(image_bytes, profile, self.state['volume'])
+            already_written = False
+            if target_vol['type'] == 'static' and target_vol.get('data_bytes') == len(image_bytes):
+                readback = t.run(
+                    f'dd if={shlex.quote(self.state["volume"])} bs={img_geom["ubi_leb_bytes"]} '
+                    f'count={img_geom["leb_count"]} 2>/dev/null | sha256sum'
+                ).split()[0]
+                already_written = (readback == image_sha)
+            if already_written:
+                self.state['rootfs_programming'] = 'verified_existing_image_no_write'
+            else:
+                self.staging(t, len(image_bytes))
+                TELNET.upload_bytes(t, image_bytes, RAM + '/rootfs.ubifs')
+                TELNET.upload_bytes(t, (ROOT / 'scripts/telnet-flash-rootfs.sh').read_bytes(), RAM + '/flash-rootfs.sh')
+                base = 'sh ' + RAM + '/flash-rootfs.sh ' + RAM + '/rootfs.ubifs ' + self.state['volume'] + ' ' + image_sha
+                self.rescue(t, unmounted=True)
+                t.run(base, timeout=30)
+                t.run(base + ' --write', timeout=180)
+                t.run('rm ' + RAM + '/rootfs.ubifs')
+                self.state['rootfs_programming'] = 'programmed_and_readback_verified'
             if 'provisioning_nonce' not in self.state:
                 self.state['provisioning_nonce'] = secrets.token_hex(32)
                 self.save()
-            self.offline_verify(t, image.parent, install_nonce=True)
+            self.offline_verify(t, image.parent, install_nonce=True,
+                                seed_data=bool(self.state.get('data_volume')))
             self.rescue(t, unmounted=True)
 
-    def offline_verify(self, t, image_dir, install_nonce=False):
+    def offline_verify(self, t, image_dir, install_nonce=False, seed_data=False):
         # Mount only for offline program/config verification. Never start media
         # from this root, and normally unmount even when verification fails.
-        t.run('mkdir -p /system; mount -t ubifs ' + self.state['volume'] + ' /system')
+        data_vol = self.state.get('data_volume')
+        if data_vol:
+            if seed_data:
+                seed_bytes = self._build_data_seed_archive()
+                self.staging(t, len(seed_bytes) + 262144)
+                TELNET.upload_bytes(t, seed_bytes, RAM + '/data-seed.tar.gz')
+            t.run('set -e; mkdir -p /system; '
+                  'mount -t ubifs -o ro ' + shlex.quote(self.state['volume']) + ' /system; '
+                  'mount -t ubifs -o rw,noatime ' + shlex.quote(data_vol) + ' /system/data', timeout=60)
+        else:
+            t.run('mkdir -p /system; mount -t ubifs ' + self.state['volume'] + ' /system')
         try:
+            if data_vol:
+                if t.run('if mount -o remount,rw /system 2>/dev/null; then echo RW; else echo RO; fi').strip() != 'RO':
+                    raise RuntimeError('static rootfs allowed read-write remount during offline verification')
+                if seed_data:
+                    t.run('set -e; mkdir -p /system/data/config /system/data/calibration '
+                          '/system/data/diagnostics /system/data/version /system/data/factory/etc; '
+                          'chmod 700 /system/data/config /system/data/diagnostics; '
+                          'rm -rf /system/data/factory/etc/ws73 /system/data/factory/etc/wireless; '
+                          'tar -xzf ' + RAM + '/data-seed.tar.gz -C /system/data; '
+                          'rm -f ' + RAM + '/data-seed.tar.gz; sync')
+                links = t.run('printf "%s|%s\\n" "$(readlink /system/etc/ws73)" "$(readlink /system/etc/wireless)"').strip()
+                if links != '/data/factory/etc/ws73|/data/factory/etc/wireless':
+                    raise RuntimeError('static rootfs factory calibration symlinks missing')
+                proof_path = self.work / 'configuration-proof.json'
+                if proof_path.is_file():
+                    for record in json.loads(proof_path.read_text()).get('files', []):
+                        actual_sha = t.run('sha256sum /system/data/factory/' + shlex.quote(record['path'])).split()[0]
+                        if actual_sha != record['sha256']:
+                            raise RuntimeError('offline persistent factory calibration differs from collected target')
             nonce = self.state.get('provisioning_nonce')
             if install_nonce and nonce:
                 t.run('umask 077; printf "%s\\n" ' + nonce + ' > /system/data/config/provisioning-id; '
@@ -1084,7 +1298,10 @@ class Installer:
                    {'width': self.args.width, 'height': self.args.height, 'fps': self.args.fps}.items()):
                 raise RuntimeError('offline video dimensions/fps differ from the prepared profile')
         finally:
-            t.run('sync; umount /system')
+            if data_vol:
+                t.run('sync; umount /system/data 2>/dev/null || true; umount /system')
+            else:
+                t.run('sync; umount /system')
 
     def scan(self, t):
         return json.loads(t.run(RAM + '/mtd-preflight /dev/mtd2 --name kernel'))
@@ -1115,11 +1332,12 @@ class Installer:
     def phase_kernel(self):
         self.require('rootfs')
         image = self.images() / 'kernel-reference.uImage'
+        mtd_helper = self.mtd_helper_path()
         with self.connect('rescue') as t:
             self.rescue(t, unmounted=True)
             self.offline_verify(t, image.parent)
-            self.staging(t, self.args.mtd_helper.stat().st_size + 131072)
-            TELNET.upload_bytes(t, self.args.mtd_helper.read_bytes(), RAM + '/mtd-preflight')
+            self.staging(t, mtd_helper.stat().st_size + 131072)
+            TELNET.upload_bytes(t, mtd_helper.read_bytes(), RAM + '/mtd-preflight')
             t.run('chmod 700 ' + RAM + '/mtd-preflight')
             before = self.scan(t)
             validate_kernel_scan(before, image.stat().st_size)
@@ -1136,7 +1354,7 @@ class Installer:
                 self.state['kernel_scan'] = before
                 self.state['kernel_programming'] = 'verified_existing_image_no_erase'
                 return
-            self.staging(t, image.stat().st_size + self.args.mtd_helper.stat().st_size)
+            self.staging(t, image.stat().st_size + mtd_helper.stat().st_size)
             TELNET.upload_bytes(t, image.read_bytes(), RAM + '/kernel.uImage')
             self.rescue(t, unmounted=True)
             if t.run('sha256sum /dev/mtd0 /dev/mtd1') != protected:
@@ -1238,6 +1456,33 @@ class Installer:
             if report['protected_sha256'] != self.state['probe']['protected_sha256']:
                 raise RuntimeError('boot/environment were changed')
             manifest = json.loads((self.images() / 'manifest.json').read_text())
+            if manifest.get('flash', {}).get('separate_data_volume') or self.state.get('data_volume'):
+                storage_check = t.run(
+                    'root_row=$(awk \'$2=="/"{print $1, $3, $4}\' /proc/mounts); '
+                    'data_row=$(awk \'$2=="/data"{print $1, $3, $4}\' /proc/mounts); '
+                    'r_type=$(cat /sys/class/ubi/ubi0_0/type 2>/dev/null || true); '
+                    'r_name=$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null || true); '
+                    'd_type=$(cat /sys/class/ubi/ubi0_1/type 2>/dev/null || true); '
+                    'd_name=$(cat /sys/class/ubi/ubi0_1/name 2>/dev/null || true); '
+                    'cfg_state=$(head -n 1 /run/camera/config-storage 2>/dev/null || true); '
+                    'if mount -o remount,rw / 2>/dev/null; then remount=RW_ALLOWED; else remount=RO_LOCKED; fi; '
+                    'printf "%s\\n%s\\n%s:%s|%s:%s|%s|%s\\n" "$root_row" "$data_row" "$r_name" "$r_type" "$d_name" "$d_type" "$cfg_state" "$remount"'
+                ).splitlines()
+                if len(storage_check) != 3:
+                    raise RuntimeError('unable to inspect live rootfs/data mount state')
+                root_fields = storage_check[0].split()
+                data_fields = storage_check[1].split()
+                if (len(root_fields) != 3 or root_fields[1] != 'ubifs' or
+                        'ro' not in root_fields[2].split(',') or
+                        len(data_fields) != 3 or data_fields[1] != 'ubifs' or
+                        'rw' not in data_fields[2].split(',') or
+                        storage_check[2] != 'rootfs:static|data:dynamic|persistent|RO_LOCKED'):
+                    raise RuntimeError('live static read-only rootfs or persistent writable data verification failed')
+                report['storage_layout'] = {
+                    'rootfs_mount': storage_check[0], 'data_mount': storage_check[1],
+                    'rootfs_volume_type': 'static', 'data_volume_type': 'dynamic',
+                    'rootfs_remount_rw_blocked': True,
+                }
             for name, record in manifest['debug_symbols']['userspace'].items():
                 if t.run('sha256sum /usr/bin/' + shlex.quote(name)).split()[0] != record['deployed_sha256']:
                     raise RuntimeError('installed program differs from the written package')
@@ -1264,9 +1509,10 @@ class Installer:
             if module_hashes != expected_modules:
                 raise RuntimeError('installed 42-module suite differs from the matched package')
             proof_mode = self.provisioning_proof(t, manifest)
-            self.staging(t, self.args.mtd_helper.stat().st_size + 131072)
+            mtd_helper = self.mtd_helper_path()
+            self.staging(t, mtd_helper.stat().st_size + 131072)
             try:
-                TELNET.upload_bytes(t, self.args.mtd_helper.read_bytes(), RAM + '/mtd-preflight')
+                TELNET.upload_bytes(t, mtd_helper.read_bytes(), RAM + '/mtd-preflight')
                 t.run('chmod 700 ' + RAM + '/mtd-preflight')
                 scan = self.scan(t)
                 if scan != self.state['kernel_scan']:
@@ -1346,7 +1592,8 @@ def main():
     parser.add_argument('--fps', type=int, default=30)
     parser.add_argument('--rt-media-dir', type=Path, default=ROOT / 'build/rt-media-output')
     parser.add_argument('--watchdog-binary', type=Path, default=ROOT / 'build/early-initramfs/root/sbin/rescue-watchdog')
-    parser.add_argument('--mtd-helper', type=Path, default=ROOT / 'build/arm/mtd-preflight')
+    parser.add_argument('--mtd-helper', type=Path, default=None,
+                        help='ARM mtd-preflight helper (defaults to tools/mtd-preflight in --release-bundle or build/arm/mtd-preflight)')
     parser.add_argument('--timeout', type=float, default=1800, help='overall deadline in seconds (default 1800)')
     parser.add_argument('--resume', action='store_true', help='run from the first unverified checkpoint; live identity/image/mount guards still apply')
     parser.add_argument('--quiet', action='store_true', help='write phase output to private work-dir log; print only final result')
@@ -1386,6 +1633,8 @@ def main():
                           open_module_count=sum(line.split()[0].startswith('open_') for line in installed['modules'].splitlines()),
                           video={'width': state['width'], 'height': state['height'], 'fps_target': state['fps_target']},
                           watchdog_active=state['watchdog_active'], sync_state=state['sync_state'])
+            if 'storage_layout' in installed:
+                result['rootfs_read_only'] = bool(installed['storage_layout'].get('rootfs_remount_rw_blocked'))
     except Exception as error:
         code = 1
         # Remote shell errors can include private file text; the public result

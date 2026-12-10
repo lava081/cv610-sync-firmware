@@ -638,6 +638,178 @@ class Guards(unittest.TestCase):
             self.installer.offline_verify(Target(), image)
         self.assertEqual(calls[-1], 'sync; umount /system')
 
+    def test_select_ubi_layout_and_zero_repack_release_split_volumes(self):
+        legacy = {'ubi_volumes': [{'device': 'ubi0_0', 'name': 'ubifs', 'type': 'dynamic'}]}
+        self.assertEqual(flash.select_ubi_layout(legacy)['layout'], 'single_dynamic')
+        split = {'ubi_volumes': [
+            {'device': 'ubi0_0', 'name': 'rootfs', 'type': 'static'},
+            {'device': 'ubi0_1', 'name': 'data', 'type': 'dynamic'},
+        ]}
+        self.assertEqual(flash.select_ubi_layout(split), {
+            'layout': 'split_ro_rw', 'ubi_device': 'ubi0',
+            'volume': '/dev/ubi0_0', 'data_volume': '/dev/ubi0_1',
+        })
+        with self.assertRaisesRegex(RuntimeError, 'static rootfs'):
+            flash.select_ubi_layout({'ubi_volumes': [
+                {'device': 'ubi0_0', 'name': 'a', 'type': 'dynamic'},
+                {'device': 'ubi0_1', 'name': 'b', 'type': 'dynamic'},
+            ]})
+
+        # Zero-repack release preparation uses the release's rootfs.ubifs verbatim without mkfs.ubifs/fakeroot.
+        geom_test_spec = importlib.util.spec_from_file_location('test_geom', ROOT / 'tests/test_flash_geometry.py')
+        geom_test = importlib.util.module_from_spec(geom_test_spec)
+        geom_test_spec.loader.exec_module(geom_test)
+        fixture_spec = importlib.util.spec_from_file_location('flash_fdt_fixtures', ROOT / 'tests/flash_fdt.py')
+        fixtures = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixtures)
+
+        rel = self.directory / 'release-dir'
+        (rel / 'early-rescue').mkdir(parents=True)
+        (rel / 'tools').mkdir(parents=True)
+        (rel / 'tools/mtd-preflight').write_bytes(b'bundled-mtd-helper')
+        static_tree = fixtures.fixture_tree()
+        (rel / 'factory-board.dtb').write_bytes(fixtures.encode(static_tree))
+        dtb_sha = flash.digest(rel / 'factory-board.dtb')
+        (rel / 'board-fit-identity.json').write_text(json.dumps({'dtb_sha256': dtb_sha}))
+        rootfs_img = geom_test.image(count=70, maximum=70)
+        (rel / 'rootfs.ubifs').write_bytes(rootfs_img)
+        (rel / 'kernel-reference.uImage').write_bytes(b'immutable-kernel-fit')
+        cpio_stage = self.directory / 'cpio-stage'
+        for sub in ('bin', 'sbin', 'etc'):
+            (cpio_stage / sub).mkdir(parents=True)
+        (cpio_stage / 'bin/busybox').write_bytes(b'static-rescue-bb')
+        (cpio_stage / 'sbin/rescue-watchdog').write_bytes(b'static-wdt')
+        accounts = {}
+        for name in ('passwd', 'shadow', 'group'):
+            p = cpio_stage / 'etc' / name
+            p.write_text(name + ':x\n')
+            accounts[name] = flash.digest(p)
+        cpio_files = 'bin/busybox\nsbin/rescue-watchdog\netc/passwd\netc/shadow\netc/group\n'
+        cpio_bytes = subprocess.check_output(
+            ['cpio', '-o', '-H', 'newc', '--quiet'], input=cpio_files.encode(), cwd=str(cpio_stage))
+        (rel / 'early-rescue/initramfs.cpio').write_bytes(cpio_bytes)
+        rel_manifest = {
+            'variant': 'rt', 'bootloader_image_included': False,
+            'flash': {'rootfs_volume_type': 'static', 'rootfs_read_only': True,
+                      'separate_data_volume': True, 'ubi_volume_template_mib': 32},
+            'rt_media': {'modules': []},
+            'debug_symbols': {'userspace': {}},
+            'factory_preservation': {'account_sha256': accounts},
+            'artifacts': {
+                name: {'sha256': flash.digest(rel / name), 'size': (rel / name).stat().st_size}
+                for name in ('rootfs.ubifs', 'kernel-reference.uImage')
+            },
+        }
+        (rel / 'manifest.json').write_text(json.dumps(rel_manifest))
+
+        args = SimpleNamespace(work_dir=self.directory / 'work-rel', interface='test0', host='192.168.50.23',
+                               address='192.168.50.23', mac=MAC, port=23, release_bundle=rel, image=None,
+                               kernel_dir=None, target_kernel_record=None, configuration_record=None,
+                               runtime_data_root=None, dt_audit=None, width=1280, height=720, fps=30,
+                               mtd_helper=None)
+        inst = flash.Installer(args)
+        self.assertEqual(inst.mtd_helper_path(), rel / 'tools/mtd-preflight')
+        (inst.work / 'runtime.dtb').write_bytes(fixtures.encode(static_tree))
+        (inst.work / 'factory-config/etc/ws73').mkdir(parents=True)
+        (inst.work / 'factory-config/etc/ws73/wifi_cali.bin').write_bytes(b'cali-bytes')
+        flash.atomic_json(inst.work / 'configuration-proof.json', {
+            'identity': {'mac': MAC, 'boot_id': 'b1'},
+            'files': [{'path': 'etc/ws73/wifi_cali.bin',
+                       'sha256': flash.digest(inst.work / 'factory-config/etc/ws73/wifi_cali.bin')}],
+        })
+        legacy_prof = geom_test.profile()
+        legacy_prof['ubi_volumes'][0]['reserved_ebs'] = 744
+        inst.state.update(
+            identity={'mac': MAC, 'boot_id': 'b1'},
+            flash_profile=legacy_prof, ubi_layout='single_dynamic',
+            volume='/dev/ubi0_0', data_volume=None,
+            device_id='cv610-preserved',
+            phases={'collect': {'status': 'verified'}},
+        )
+        inst.phase_prepare()
+        prepared = Path(inst.state['image_dir'])
+        self.assertEqual(flash.digest(prepared / 'rootfs.ubifs'), flash.digest(rel / 'rootfs.ubifs'))
+
+        # Verify data-seed archive contains config/{camera.conf,deploy.json} and factory/etc/ws73/wifi_cali.bin
+        seed_archive = inst._build_data_seed_archive()
+        import tarfile as tf_mod
+        with tf_mod.open(fileobj=io.BytesIO(seed_archive), mode='r:gz') as tar_check:
+            names = set(tar_check.getnames())
+            self.assertIn('config/camera.conf', names)
+            self.assertIn('config/deploy.json', names)
+            self.assertIn('factory/etc/ws73/wifi_cali.bin', names)
+            self.assertEqual(tar_check.extractfile('factory/etc/ws73/wifi_cali.bin').read(), b'cali-bytes')
+
+        # Verify _ensure_split_ubi_volumes uploads rescue_busybox when native ubimkvol is absent
+        # and passes POSIX option-before-device arguments for musl BusyBox getopt.
+        split_prof = geom_test.profile()
+        split_prof['ubi_volumes'] = [
+            {'device': 'ubi0_0', 'leb_size': 126976, 'reserved_ebs': 264,
+             'data_bytes': len(rootfs_img), 'type': 'static', 'name': 'rootfs', 'block_mapped': False},
+            {'device': 'ubi0_1', 'leb_size': 126976, 'reserved_ebs': 480,
+             'data_bytes': 0, 'type': 'dynamic', 'name': 'data', 'block_mapped': False},
+        ]
+        executed = []
+        inst.staging = lambda *a: None
+        class SplitSession:
+            def run(self, cmd, **kw):
+                executed.append(cmd)
+                if cmd.startswith('command -v ubimkvol'):
+                    return 'no\n'
+                if '--list | grep -qx ubimkvol' in cmd:
+                    return 'ok\n'
+                return ''
+        with patch.object(flash.TELNET, 'upload_bytes') as up, \
+                patch.object(flash, 'parse_probe', return_value=split_prof):
+            updated = inst._ensure_split_ubi_volumes(
+                SplitSession(), legacy_prof, json.loads((prepared / 'manifest.json').read_text()))
+        self.assertEqual(updated, split_prof)
+        self.assertEqual(inst.state['ubi_layout'], 'split_ro_rw')
+        self.assertEqual(inst.state['data_volume'], '/dev/ubi0_1')
+        self.assertTrue(any(call.args[2].endswith('/ubi-busybox') for call in up.call_args_list))
+        mkvol_cmd = next(c for c in executed if 'ubirmvol -n' in c)
+        self.assertIn('ubirmvol -n 0 /dev/ubi0', mkvol_cmd)
+        self.assertIn('ubimkvol -n 0 -t static -N rootfs -s 33521664 /dev/ubi0', mkvol_cmd)
+        self.assertIn('ubimkvol -n 1 -t dynamic -N data -m /dev/ubi0', mkvol_cmd)
+
+        # Verify fetch_file accepts /data/factory/etc/{ws73,wireless}/... and normalizes proof path
+        payload = b'factory-wireless-cfg'
+        pay_sha = hashlib.sha256(payload).hexdigest()
+        b64 = flash.base64.b64encode(payload).decode()
+        rec = inst.fetch_file(
+            SimpleNamespace(run=lambda c: f'{pay_sha}  /data/factory/etc/wireless/hostapd.conf\n{b64}\n'),
+            '/data/factory/etc/wireless/hostapd.conf',
+            self.directory / 'fetched-hostapd.conf', 65536)
+        self.assertEqual(rec['path'], 'etc/wireless/hostapd.conf')
+
+        # Verify phase_verify enforces static RO rootfs (RO_LOCKED) and persistent RW /data
+        status, responses, _ = self.verify_target_fixture()
+        self.installer.state['data_volume'] = '/dev/ubi0_1'
+        storage_cmd = next(
+            k for k in [
+                'root_row=$(awk \'$2=="/"{print $1, $3, $4}\' /proc/mounts); '
+                'data_row=$(awk \'$2=="/data"{print $1, $3, $4}\' /proc/mounts); '
+                'r_type=$(cat /sys/class/ubi/ubi0_0/type 2>/dev/null || true); '
+                'r_name=$(cat /sys/class/ubi/ubi0_0/name 2>/dev/null || true); '
+                'd_type=$(cat /sys/class/ubi/ubi0_1/type 2>/dev/null || true); '
+                'd_name=$(cat /sys/class/ubi/ubi0_1/name 2>/dev/null || true); '
+                'cfg_state=$(head -n 1 /run/camera/config-storage 2>/dev/null || true); '
+                'if mount -o remount,rw / 2>/dev/null; then remount=RW_ALLOWED; else remount=RO_LOCKED; fi; '
+                'printf "%s\\n%s\\n%s:%s|%s:%s|%s|%s\\n" "$root_row" "$data_row" "$r_name" "$r_type" "$d_name" "$d_type" "$cfg_state" "$remount"'
+            ])
+        responses[storage_cmd] = (
+            'ubi0:rootfs ubifs ro,relatime\n'
+            'ubi0:data ubifs rw,noatime\n'
+            'rootfs:static|data:dynamic|persistent|RO_LOCKED\n'
+        )
+        with patch.object(flash.TELNET, 'upload_bytes'):
+            self.installer.phase_verify()
+            installed = json.loads((self.installer.work / 'installed.json').read_text())
+            self.assertTrue(installed['storage_layout']['rootfs_remount_rw_blocked'])
+            responses[storage_cmd] = responses[storage_cmd].replace('RO_LOCKED', 'RW_ALLOWED')
+            with self.assertRaisesRegex(RuntimeError, 'static read-only rootfs'):
+                self.installer.phase_verify()
+
 
 if __name__ == '__main__':
     unittest.main()
