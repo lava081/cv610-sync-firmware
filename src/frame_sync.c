@@ -150,7 +150,7 @@ int frame_servo_observe(struct frame_servo *s, uint64_t utc_ns, int correlated,
     }
     double horizon = 6;
     if (one_sided && (error > 2000000 || error < -2000000))
-        horizon = 32;
+        horizon = 16;
     else if (one_sided && (error > 200000 || error < -200000))
         horizon = 8;
     double correction = s->integral_ns - error / horizon;
