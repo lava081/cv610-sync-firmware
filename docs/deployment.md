@@ -21,7 +21,7 @@ python3 scripts/telnet-deploy.py --config deploy.json deploy artifacts/cam-0.1.0
 
 新 Rootfs 以配置中的部署地址启动，同时保留 `192.168.1.168/24` 维护别名。非法部署 JSON 保留上次有效配置；应用配置无法读取时，网络启动回退到默认配置，以便通过 Telnet 修复。
 
-Rootfs 上的有效部署文件为 `/data/config/deploy.json`。可写 UBIFS/JFFS2 根上的 `/data/config` 会直接持久保存配置，无需额外数据分区；启动模板只补充缺失文件。也可在核验后通过 fstab 挂载独立的可写持久 `/data`。只读或无法写入的存储使用保留可读配置的 RAM 回退，并报告 `W_CONFIG_VOLATILE`，此时修改不能保证设备重启后保留；可通过 `/run/camera/config-storage` 核对存储状态。
+Rootfs 上的有效部署文件为 `/data/config/deploy.json`。正式 Release 刷写将 `ubi0` 划分为 `static` 只读根卷 `ubi0:rootfs`（内核级禁止 `rw` 挂载及 `remount,rw`）与 `dynamic` 可读写数据卷 `ubi0:data`（由 `rcS` 自动以 `rw,noatime` 挂载至 `/data`），单机 `/data/config`、`/data/factory/etc/{ws73,wireless}` 校准及 `/data/diagnostics` 均持久保存在 `ubi0:data`。开发态单卷可写 UBIFS/JFFS2 根上的 `/data/config` 也可直接持久保存配置；只读且无独立数据卷的存储则回退到 RAM 并报告 `W_CONFIG_VOLATILE`；可通过 `/run/camera/config-storage` 核对存储状态。
 
 修改已部署目录中的 JSON 后运行：
 

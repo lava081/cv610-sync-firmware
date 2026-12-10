@@ -55,7 +55,7 @@ make host
 
 ## 烧录与配置
 
-使用 [一键烧录工具](scripts/flash-camera.py) 和 [Agent 烧录技能](skills/flash-camera/SKILL.md) 完成设备识别、配置采集、按实际 MTD/UBI 信息制镜像、Telnet 写入及回读校验。支持直接以 CI 发布的 Release 固件包（`--release-bundle`）作为输入完成烧录，主机侧仅需 Python 3 标准库与 `mkfs.ubifs` 等基础系统工具，无需本地交叉编译链或宿主机编译产物。流程保留原厂配置，使用独立标准维护账号，不备份原固件。Flash 主数据预算为 128 MiB。
+使用 [一键烧录工具](scripts/flash-camera.py) 和 [Agent 烧录技能](skills/flash-camera/SKILL.md) 完成设备识别、出厂校准采集、Telnet 写入及回读校验。支持直接以 CI 发布的 Release 固件包（`--release-bundle`）作为唯一产物输入原样烧录，主机侧仅需 Python 3 标准库及 `tar`/`cpio` 基础工具，不在宿主机修改或重打包 `rootfs.ubifs`，无需本地交叉编译链、`mkfs.ubifs` 或宿主机编译产物。`mtd3`（`ubi0`）划分为静态只读根卷 `ubi0:rootfs`（`static` UBI 卷，内核级禁止挂载或重挂载为可写）与独立可读写数据卷 `ubi0:data`（`dynamic` UBIFS 卷，保存单机部署配置、出厂校准文件及诊断记录）；复刷时自动回读比对内核并在一致时跳过 `mtd2` 擦写。流程保留原厂校准配置，使用独立标准维护账号，不备份原固件。Flash 主数据预算为 128 MiB。
 
 [deploy.json](deploy.json) 定义部署地址与采集方式，默认部署地址为 `192.168.50.21`。维护/救援地址 `192.168.1.168` 仅用于烧录和根文件系统故障恢复；相机按正式部署 IP 正常启动后会自动释放 `192.168.1.168`，避免多机同网段 ARP 冲突。修改配置无需重新编译，采集模式、边沿和曝光等参数在下次服务启动时生效。已部署设备通过 RTSP 控制接口免凭据修改配置与重启服务，详见 [运行时控制](docs/runtime-control.md)。
 
