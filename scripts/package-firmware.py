@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 from flash_geometry import CAPACITY_LIMIT, load_geometry
 from factory_preserve import preserve, preserve_configuration, verify_rescue_accounts
 from runtime_data_preserve import preserve_runtime
@@ -347,7 +346,6 @@ def main():
             os.utime(p, (EPOCH, EPOCH))
     os.utime(stage, (EPOCH, EPOCH))
     archive(stage, out / 'rootfs.tar.gz')
-    run('mkfs.jffs2', '-U', '-l', '-n', '-e', erase, '-s', page, '-r', stage, '-o', out / 'rootfs.nand.jffs2')
     # EC headers from the probe supply actual VID/data offsets. OOB and ECC
     # remain the NAND driver's responsibility and are never copied into images.
     ubifs_max_lebs = max_leb_count
@@ -366,42 +364,11 @@ def main():
         ubifs_max_lebs = limit
     else:
         run('mkfs.ubifs', '-U', '-m', minimum, '-e', leb, '-c', max_leb_count, '-r', stage, '-o', out / 'rootfs.ubifs')
-    cfg = out / 'ubinize-template.cfg'
-    if generic_readonly_rootfs:
-        cfg.write_text('[rootfs]\nmode=ubi\nimage=' + str(out / 'rootfs.ubifs') +
-                       '\nvol_id=0\nvol_type=static\nvol_name=rootfs\nvol_size=32MiB\n')
-    else:
-        cfg.write_text('[rootfs]\nmode=ubi\nimage=' + str(out / 'rootfs.ubifs') +
-                       '\nvol_id=0\nvol_type=dynamic\nvol_name=ubifs\nvol_size=' +
-                       str(args.volume_mib) + 'MiB\nvol_flags=autoresize\n')
-    subpage = min(minimum, vid & -vid)
-    run('ubinize', '-o', out / 'rootfs.ubi', '-m', minimum, '-p', erase, '-s', subpage, '-O', vid, cfg)
-    for name in ['rootfs.nand.jffs2', 'rootfs.ubifs', 'rootfs.ubi']:
-        size = (out / name).stat().st_size
-        if size > flash_bytes:
-            raise SystemExit(f'{name} is {size} bytes: exceeds 128 MiB firmware capacity')
-    if (out / 'rootfs.ubifs').stat().st_size + DIAGNOSTIC_MAX_BYTES > volume_lebs * leb:
+    ubifs_size = (out / 'rootfs.ubifs').stat().st_size
+    if ubifs_size > flash_bytes:
+        raise SystemExit(f'rootfs.ubifs is {ubifs_size} bytes: exceeds 128 MiB firmware capacity')
+    if ubifs_size + DIAGNOSTIC_MAX_BYTES > volume_lebs * leb:
         raise SystemExit('UBIFS image plus bounded persistent diagnostics exceeds the UBI logical volume')
-    # Make the shipped recipe relocatable after ubinize has consumed the path.
-    cfg.write_text(cfg.read_text().replace(str(out / 'rootfs.ubifs'), 'rootfs.ubifs'))
-    app = ROOT / 'build/staging-app-rt'
-    if app.exists():
-        shutil.rmtree(app)
-    (app / 'bin').mkdir(parents=True)
-    for name in PROGRAMS:
-        copy(stage / 'usr/bin' / name, app / 'bin' / name, 0o755)
-    copy(ROOT / 'board/hi3516cv610/overlay/etc/camera/camera.conf', app / 'camera.conf', 0o644)
-    copy(ROOT / 'deploy.json', app / 'deploy.json', 0o644)
-    copy(ROOT / 'board/hi3516cv610/overlay/etc/camera/diagnostics.conf', app / 'diagnostics.conf', 0o644)
-    copy(ROOT / 'board/hi3516cv610/overlay/usr/bin/camera_diag', app / 'bin/camera_diag', 0o755)
-    for name in ['board-run.sh', 'telnet-install-app.sh', 'configure-runtime.sh']:
-        copy(ROOT / 'scripts' / name, app / name, 0o755)
-    guide = ROOT / 'md/bringup.md'
-    if not guide.is_file():
-        guide = ROOT / 'docs/deployment.md'
-    copy(guide, app / 'BRINGUP.md', 0o644)
-    copy_project_licenses(app)
-    archive(app, out / 'camera-app.tar.gz')
     for name in ['bringup.md', 'requirements.md', 'hardware-audit.md']:
         if (ROOT / 'md' / name).is_file():
             copy(ROOT / 'md' / name, out / name)
@@ -545,7 +512,7 @@ def main():
     (out / 'SHA256SUMS').write_text(''.join(sha(p)+'  '+str(p.relative_to(out))+'\n' for p in files))
     print(out)
     for p in sorted(out.iterdir()):
-        if p.is_file() and p.suffix in ['.gz', '.ubi', '.ubifs', '.jffs2']:
+        if p.is_file() and p.suffix in ['.gz', '.ubifs']:
             print(f'{p.name}: {p.stat().st_size} bytes')
 
 

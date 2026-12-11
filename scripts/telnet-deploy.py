@@ -9,17 +9,15 @@ import argparse
 import base64
 import hashlib
 import ipaddress
-import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import socket
-import tarfile
 import time
 import uuid
-from flash_geometry import PROBE_COMMAND, parse_probe, refuse_mounted_volume, ubifs_geometry, validate_volume_image
+from flash_geometry import PROBE_COMMAND, parse_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 IAC, WILL, WONT, DO, DONT, SB, SE = 255, 251, 252, 253, 254, 250, 240
@@ -175,86 +173,6 @@ def probe(t, args):
     print(dest)
 
 
-def deploy(t, args):
-    path = Path(args.archive).resolve()
-    data = path.read_bytes()
-    if len(data) > 8 * 1024 * 1024:
-        raise SystemExit('application bundle exceeds 8 MiB transfer bound')
-    allowed = {'bin', 'camera.conf', 'deploy.json', 'board-run.sh', 'telnet-install-app.sh', 'configure-runtime.sh', 'BRINGUP.md'}
-    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
-        total = 0
-        for entry in archive:
-            total += entry.size
-            if total > 16 * 1024 * 1024 or entry.size > 8 * 1024 * 1024:
-                raise SystemExit('expanded application archive exceeds transfer budget')
-            pieces = [x for x in entry.name.split('/') if x not in ('', '.')]
-            if entry.name.startswith('/') or '..' in pieces or (pieces and pieces[0] not in allowed) or not (entry.isfile() or entry.isdir()):
-                raise SystemExit('unsafe application archive; factory files must not be overwritten')
-    local_sha = hashlib.sha256(data).hexdigest()
-    dest = '/tmp/cam-dev1-upload'
-    required_kib = (len(data) + total + 1023) // 1024 + 4096
-    available = int(t.run("awk '/MemAvailable:/ {print $2}' /proc/meminfo").strip())
-    if available < required_kib:
-        raise SystemExit('insufficient RAM for application staging')
-    # The factory /tmp may be on persistent flash. Prove our staging directory
-    # is RAM-backed instead of relying on its name or on the new rootfs layout.
-    t.run('set -e; mkdir -p '+dest+"; if awk '$2==\""+dest+"\" {found=1} END{exit !found}' /proc/mounts; then "
-          "awk '$2==\""+dest+"\" && $3==\"tmpfs\" {found=1} END{exit !found}' /proc/mounts; "
-          'else mount -t tmpfs -o size=28m,mode=0700 tmpfs '+dest+'; fi; command -v base64; command -v sha256sum')
-    upload_bytes(t, data, dest + '/app.tar.gz')
-    remote_sha = t.run('sha256sum ' + dest + '/app.tar.gz').split()[0]
-    if remote_sha != local_sha:
-        raise RuntimeError('uploaded image SHA256 mismatch; nothing installed')
-    t.run(f'mkdir -p {dest}/app; tar -xzf {dest}/app.tar.gz -C {dest}/app')
-    # Send the CURRENT external JSON separately. Changing it requires neither
-    # rebuilding nor repacking the application archive.
-    encoded_config = base64.b64encode(Path(args.config).read_bytes()).decode()
-    t.run("printf '%s' " + shlex.quote(encoded_config) + ' | base64 -d > ' + dest + '/app/deploy.json')
-    print('Verified application staged in ' + dest + '/app; factory files unchanged')
-    if args.destination:
-        if not re.fullmatch(r'/[A-Za-z0-9/_.-]+', args.destination):
-            raise SystemExit('invalid persistent destination')
-        result = t.run('sh ' + dest + '/app/telnet-install-app.sh ' + shlex.quote(args.destination) + ' 0.1.0-dev5')
-        print(result)
-
-
-def flash_rootfs(t, args):
-    path = Path(args.image).resolve()
-    data = path.read_bytes()
-    if len(data) > 16 * 1024 * 1024 or data[:4] != bytes.fromhex('31181006'):
-        raise SystemExit('expected a UBIFS volume image of at most 16 MiB')
-    if not re.fullmatch(r'/dev/ubi\d+_\d+', args.volume):
-        raise SystemExit('explicit /dev/ubiN_M required; partition numbers are never inferred')
-    try:
-        ubifs_geometry(data)
-        # Check the concrete current target before allocating RAM or uploading.
-        # The board-side validator repeats these checks immediately before write.
-        profile = parse_probe(t.run(PROBE_COMMAND))
-        geometry, volume, image = validate_volume_image(data, profile, args.volume)
-        refuse_mounted_volume(args.volume, volume['name'], t.run('cat /proc/mounts'), t.run('cat /proc/cmdline'))
-    except (ValueError, KeyError) as error:
-        raise SystemExit(str(error)) from error
-    print(f"MTD/UBI preflight: {geometry['mtd_device']}, page {geometry['page_bytes']}, "
-          f"erase {geometry['erase_bytes']}, min I/O {geometry['min_io_bytes']}, "
-          f"LEB {geometry['ubi_leb_bytes']}; image {image['leb_count']} LEBs")
-    required_kib = (len(data)+1023)//1024 + 4096
-    available = int(t.run("awk '/MemAvailable:/ {print $2}' /proc/meminfo").strip())
-    if available < required_kib:
-        raise SystemExit('insufficient RAM for a safe staging buffer')
-    dest = '/run/cam-rootfs-flash'
-    t.run('mkdir -p '+dest+"; awk '$2==\""+dest+"\" && $3==\"tmpfs\" {found=1} END{exit !found}' /proc/mounts || mount -t tmpfs -o size=20m,mode=0700 tmpfs "+dest)
-    t.run('command -v base64; command -v sha256sum; command -v ubiupdatevol')
-    for name, payload in [('rootfs.ubifs', data), ('flash.sh', (ROOT / 'scripts/telnet-flash-rootfs.sh').read_bytes())]:
-        upload_bytes(t, payload, dest + '/' + name)
-    expected = hashlib.sha256(data).hexdigest()
-    command = 'sh '+dest+'/flash.sh '+dest+'/rootfs.ubifs '+shlex.quote(args.volume)+' '+expected
-    # First obtain the concrete checked target/capacity/hash. --write only runs
-    # after the same on-device validator has rejected all live mounts.
-    print(t.run(command))
-    if args.write:
-        print(t.run(command+' --write', timeout=180))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=str(ROOT / 'deploy.json'))
@@ -263,13 +181,6 @@ def main():
     parser.add_argument('--user', default='root')
     sub = parser.add_subparsers(dest='operation', required=True)
     sub.add_parser('probe', help='read-only board evidence, no persistent writes')
-    p = sub.add_parser('deploy', help='stage an application through the Telnet connection')
-    p.add_argument('archive')
-    p.add_argument('--destination', help='existing mounted persistent directory; install under camera/releases only')
-    p = sub.add_parser('flash-rootfs', help='validate/program an explicit UNMOUNTED UBI volume through Telnet')
-    p.add_argument('image')
-    p.add_argument('--volume', required=True)
-    p.add_argument('--write', action='store_true')
     args = parser.parse_args()
     settings = json.loads(Path(args.config).read_text())
     ipaddress.IPv4Address(settings['network']['ip'])
@@ -278,7 +189,7 @@ def main():
     args.port = args.port or settings['target']['telnet_port']
     session = Telnet(args.host, args.port, args.user, factory_password())
     try:
-        {'probe': probe, 'deploy': deploy, 'flash-rootfs': flash_rootfs}[args.operation](session, args)
+        probe(session, args)
     finally:
         session.close()
 

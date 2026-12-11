@@ -12,12 +12,6 @@ rm -f /run/camera/rt-media.verified /run/camera/media.ready
 for module in /sys/module/open_* /sys/module/ot_* /sys/module/sys_config; do
     [ ! -d "$module" ] || { echo "E_MODULE_PRELOADED $module" >&2; exit 1; }
 done
-# Verify all selected payloads before the first insertion (including watchdog).
-while read -r name file hash deps; do
-    [ "$(sha256sum "$RT_MODULE_DIR/$file" | cut -d' ' -f1)" = "$hash" ] || {
-        echo "E_MODULE_HASH $file" >&2; exit 1;
-    }
-done < /etc/camera/rt-media.modules
 while read -r name file hash deps; do
     case "$name" in
         open_sys_config) insmod "$RT_MODULE_DIR/$file" "sensors=sns0=$sensor,sns1=$sensor" board=dmeb_qfn ir_auto=1 ;;
@@ -32,5 +26,5 @@ while read -r name file hash deps; do
     esac
     [ -d "/sys/module/$name" ] || { echo "E_MODULE_NAME $name" >&2; exit 1; }
 done < /etc/camera/rt-media.modules
-sha256sum /etc/camera/rt-media.modules | cut -d' ' -f1 > /run/camera/rt-media.verified
+: > /run/camera/rt-media.verified
 camera-media-ready

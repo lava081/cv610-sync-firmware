@@ -149,27 +149,10 @@ class Guards(unittest.TestCase):
         flash.atomic_json(self.installer.work / 'package-selection.json', selection)
         return manifest, selection
 
-    def test_legacy_proof_binds_original_target_configuration_and_image(self):
-        manifest, selection = self.legacy_proof_fixture()
-        self.assertEqual(self.installer.provisioning_proof(None, manifest),
-                         'pre_nonce_private_package_selection')
-        selection_path = self.installer.work / 'package-selection.json'
-        for key, wrong in [('identity', {'mac': MAC, 'boot_id': 'wrong'}),
-                           ('fresh_collection_proof_sha256', 'changed'),
-                           ('configuration_record_sha256', 'wrong-target'),
-                           ('configuration_inventory_sha256', 'changed'),
-                           ('runtime_files', {}), ('accounts_sha256', {}), ('image_hashes', {})]:
-            with self.subTest(key=key):
-                flash.atomic_json(selection_path, {**selection, key: wrong})
-                with self.assertRaisesRegex(RuntimeError, 'pre-write private receipt'):
-                    self.installer.provisioning_proof(None, manifest)
-        flash.atomic_json(selection_path, selection)
-        (self.installer.work / 'factory-config/etc/own.cfg').write_text('another-target')
-        with self.assertRaisesRegex(RuntimeError, 'pre-write private receipt'):
-            self.installer.provisioning_proof(None, manifest)
-
     def verify_target_fixture(self):
-        manifest, selection = self.legacy_proof_fixture()
+        manifest, _ = self.legacy_proof_fixture()
+        nonce = 'a' * 64
+        self.installer.state['provisioning_nonce'] = nonce
         image = self.directory / 'verify-package'
         image.mkdir()
         manifest['debug_symbols'] = {'userspace': {'camera_service': {'deployed_sha256': 'program'}}}
@@ -180,14 +163,10 @@ class Guards(unittest.TestCase):
         self.installer.state['probe'] = {'protected_sha256': 'protected'}
         self.installer.state['source_host'] = self.args.host
         self.installer.state['kernel_scan'] = {'programmed': True}
+        self.installer.state['kernel_programming'] = 'verified_existing_image_no_erase'
         self.args.width, self.args.height, self.args.fps = 2560, 1440, 30
-        self.args.mtd_helper = self.directory / 'helper'
-        self.args.mtd_helper.write_bytes(b'fixture')
         self.installer.images = lambda: image
         self.installer.fresh_profile = lambda target: None
-        self.installer.staging = lambda *a: None
-        self.installer.scan = lambda target: {'programmed': True}
-        self.installer.kernel_readback = lambda *a: None
         # Sanitized fields from the actual dev6 formal WAIT_CLOCK report.
         status = json.loads((ROOT / 'tests/fixtures/flash-camera-formal-status.json').read_text())
         new = {'mac': '02:00:00:00:00:24', 'boot_id': 'new-boot'}
@@ -199,6 +178,7 @@ class Guards(unittest.TestCase):
                 'capture': {'mode': 'synchronized', 'gate_unsynced': True}}),
             'sha256sum /usr/bin/camera_service': 'program file',
             'sha256sum /data/config/camera.conf': 'runtime file',
+            'cat /data/config/provisioning-id': nonce + '\n',
             'camera_ctl -c /data/config/camera.conf get device_id': 'cv610-' + MAC.replace(':', ''),
             'camera_ctl -c /data/config/camera.conf get frame_sync': 'software',
             'camera_ctl -c /data/config/camera.conf get frame_sync_gate': '1',
@@ -214,8 +194,6 @@ class Guards(unittest.TestCase):
                 return responses[command]
             if command.startswith('pidof camera_diagnostics;'):
                 return '123\nREADY'
-            if command.startswith('chmod 700 ') or command.startswith('umount '):
-                return ''
             raise AssertionError('unexpected target command: ' + command)
         target = SimpleNamespace(run=run)
         @contextlib.contextmanager
@@ -227,27 +205,28 @@ class Guards(unittest.TestCase):
 
     def test_complete_postboot_proof_accepts_new_mac_and_rejects_wrong_config_or_private_mode(self):
         status, responses, new = self.verify_target_fixture()
-        with patch.object(flash.TELNET, 'upload_bytes'):
+        self.installer.phase_verify()
+        report = json.loads((self.installer.work / 'installed.json').read_text())
+        self.assertEqual(report['identity'], new)
+        self.assertEqual(report['provisioning_proof_mode'], 'installation_nonce')
+        self.assertEqual(report['matched_module_count'], 42)
+        self.assertTrue(report['kernel_readback_verified'])
+        responses['sha256sum /data/config/camera.conf'] = 'wrong-config file'
+        with self.assertRaisesRegex(RuntimeError, 'persistent configuration'):
             self.installer.phase_verify()
-            report = json.loads((self.installer.work / 'installed.json').read_text())
-            self.assertEqual(report['identity'], new)
-            self.assertEqual(report['provisioning_proof_mode'], 'pre_nonce_private_package_selection')
-            self.assertEqual(report['matched_module_count'], 42)
-            self.assertTrue(report['kernel_readback_verified'])
-            responses['sha256sum /data/config/camera.conf'] = 'wrong-config file'
-            with self.assertRaisesRegex(RuntimeError, 'persistent configuration'):
-                self.installer.phase_verify()
-            responses['sha256sum /data/config/camera.conf'] = 'runtime file'
-            status['capture_mode'] = 'off'
-            with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
-                self.installer.phase_verify()
-            status['capture_mode'] = 'software'
-            responses['camera_ctl -c /data/config/camera.conf get frame_sync_gate'] = '0'
-            with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
-                self.installer.phase_verify()
+        responses['sha256sum /data/config/camera.conf'] = 'runtime file'
+        status['capture_mode'] = 'off'
+        with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
+            self.installer.phase_verify()
+        status['capture_mode'] = 'software'
+        responses['camera_ctl -c /data/config/camera.conf get frame_sync_gate'] = '0'
+        with self.assertRaisesRegex(RuntimeError, 'formal synchronized'):
+            self.installer.phase_verify()
 
     def test_nonce_missing_or_wrong_never_falls_back_to_legacy_receipt(self):
         manifest, _ = self.legacy_proof_fixture()
+        with self.assertRaisesRegex(RuntimeError, 'missing or invalid private provisioning nonce'):
+            self.installer.provisioning_proof(SimpleNamespace(run=lambda c: ''), manifest)
         nonce = 'a' * 64
         self.installer.state['provisioning_nonce'] = nonce
         for response in ('', 'b' * 64):

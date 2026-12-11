@@ -226,24 +226,22 @@ int main(int argc,char **argv){
     FILE *f=fopen("/proc/sys/kernel/random/boot_id","r");if(f){if(!fgets(boot,sizeof boot,f))strcpy(boot,"unavailable");fclose(f);boot[strcspn(boot,"\r\n")]=0;}
     snprintf(path,sizeof path,"%s/flight-recorder.bin",dir);
     if(flight_open(path,diagnostics,boot))perror("W_FLIGHT_RECORDER_DISABLED");
-    int ctl=control_socket(sock);if(ctl<0){perror("E_CONTROL_SOCKET");close(lock);return diagnostic_exit(1);}
-    struct rtsp_server *r=rtsp_open(c.rtsp_port,!strcmp(c.codec,"h265"));if(!r){perror("E_RTSP_BIND");close(ctl);unlink(sock);close(lock);return diagnostic_exit(1);}
+    int ctl=-1,wd=-1,rc=1,loop=0;struct rtsp_server *r=NULL;struct media *media=NULL;struct external_reference reference={0};struct watchdog_session watchdog={.fd=-1,.control=-1};
+    if((ctl=control_socket(sock))<0){perror("E_CONTROL_SOCKET");goto cleanup;}
+    if(!(r=rtsp_open(c.rtsp_port,!strcmp(c.codec,"h265")))){perror("E_RTSP_BIND");goto cleanup;}
     signal(SIGTERM,stop);signal(SIGINT,stop);signal(SIGPIPE,SIG_IGN);
-    flight_record(FR_MEDIA_INIT,FR_ENTER,0);
-    struct media *media=media_open(&c,fixture);flight_record(FR_MEDIA_INIT,FR_EXIT,media?0:-1);if(!media){fprintf(stderr,"E_MEDIA_INIT\n");rtsp_close(r);close(ctl);unlink(sock);close(lock);return diagnostic_exit(1);}
-    struct external_reference reference;
-    if(reference_open(&reference,&c,fixture)){perror("E_GPIO_REFERENCE");media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);return diagnostic_exit(1);}
-    struct watchdog_session watchdog={.fd=-1,.control=-1};
+    flight_record(FR_MEDIA_INIT,FR_ENTER,0);media=media_open(&c,fixture);flight_record(FR_MEDIA_INIT,FR_EXIT,media?0:-1);if(!media){fprintf(stderr,"E_MEDIA_INIT\n");goto cleanup;}
+    if(reference_open(&reference,&c,fixture)){perror("E_GPIO_REFERENCE");goto cleanup;}
     if(c.watchdog&&strcmp(media_name(),"MOCK_TEST_ONLY")){
         flight_record(FR_WATCHDOG,FR_ENTER,0);
         int acquired=watchdog_acquire(&watchdog,"/dev/watchdog","/proc/1/root/run/rescue/watchdog.sock",&watchdog_system_io);
         flight_record(FR_WATCHDOG,FR_EXIT,acquired?-errno:0);
         if(acquired){
             perror(c.watchdog==1?"E_WATCHDOG_ACQUIRE":"W_WATCHDOG_INACTIVE");
-            if(c.watchdog==1){reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);return diagnostic_exit(1);}
+            if(c.watchdog==1)goto cleanup;
         }
     }
-    int wd=watchdog.fd;if(wd>=0)flight_watchdog_result(0);
+    wd=watchdog.fd;if(wd>=0)flight_watchdog_result(0);
     struct timeline timeline={0};struct frame_meta meta={0};struct clock_model clock={.uncertainty=UINT64_MAX};struct metadata_ring ring={0};uint64_t upper=0;
     struct frame_servo servo;frame_servo_init(&servo,&c);
     struct idr_stagger stagger;idr_stagger_init(&stagger,&c);
@@ -251,8 +249,8 @@ int main(int argc,char **argv){
     rtsp_set_control(r,service_parameters,service_parameters_flushed,&remote);
     rtsp_set_control_cancel(r,service_parameters_cancelled);
     int gate_open=0,await_idr=0;uint64_t capture_observed=0,last_valid_slot=0,reference_generation=0;
-    if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");reference_close(&reference);media_close(media);rtsp_close(r);close(ctl);unlink(sock);close(lock);if(wd>=0)watchdog_finish(&watchdog,0);return diagnostic_exit(1);}
-    uint64_t started=cam_now(CLOCK_MONOTONIC),last=started,period=0,hash_changed=started;unsigned errors=0;int rc=0;uint32_t last_hash=0;int content_warning=0;
+    if(lease_sequence(dir,&timeline.seq,&upper)){fprintf(stderr,"E_FRAME_SEQUENCE\n");goto cleanup;}
+    uint64_t started=cam_now(CLOCK_MONOTONIC),last=started,period=0,hash_changed=started;unsigned errors=0;rc=0;loop=1;uint32_t last_hash=0;int content_warning=0;
     struct clock_sample previous_wall={0},wall={0};
     fprintf(stderr,"camera_service "CAM_VERSION" backend=%s rtsp=/live port=%u\n",media_name(),c.rtsp_port);
     while(!stopping){
@@ -363,6 +361,7 @@ int main(int argc,char **argv){
         }
         struct timespec delay={0,1000000};nanosleep(&delay,NULL);
     }
-    reference_close(&reference);flight_record(FR_MEDIA_CLOSE,FR_ENTER,0);media_close(media);flight_record(FR_MEDIA_CLOSE,FR_EXIT,0);rtsp_close(r);close(ctl);unlink(sock);close(lock);
-    if(wd>=0){flight_record(FR_WATCHDOG,FR_ENTER,0);int released=watchdog_finish(&watchdog,!rc);flight_record(FR_WATCHDOG,FR_EXIT,released?-errno:0);if(released){flight_record(FR_WATCHDOG,FR_ERROR,-errno);perror("E_WATCHDOG_RELEASE");rc=1;}}return diagnostic_exit(rc);
+cleanup:
+    reference_close(&reference);if(media){if(loop)flight_record(FR_MEDIA_CLOSE,FR_ENTER,0);media_close(media);if(loop)flight_record(FR_MEDIA_CLOSE,FR_EXIT,0);}if(r)rtsp_close(r);if(ctl>=0){close(ctl);unlink(sock);}close(lock);
+    if(wd>=0){if(loop)flight_record(FR_WATCHDOG,FR_ENTER,0);int released=watchdog_finish(&watchdog,loop?!rc:0);if(loop){flight_record(FR_WATCHDOG,FR_EXIT,released?-errno:0);if(released){flight_record(FR_WATCHDOG,FR_ERROR,-errno);perror("E_WATCHDOG_RELEASE");rc=1;}}}return diagnostic_exit(rc);
 }

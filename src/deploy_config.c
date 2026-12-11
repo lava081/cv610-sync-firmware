@@ -87,27 +87,22 @@ static int group(struct parser *p){
     if(bit==1){p->network_start=start;p->network_end=p->p;}
     return 0;
 }
+static int valid_netmask(const char *s){struct in_addr a;if(inet_pton(AF_INET,s,&a)!=1)return 0;uint32_t inv=~ntohl(a.s_addr);return !(inv&(inv+1));}
+static int parse_deploy(const char *path,const struct cam_config *c,char *data,size_t cap,size_t *out_n,struct parser *p){
+    FILE *f=fopen(path,"rb");if(!f)return -1;size_t n=fread(data,1,cap-1,f);int more=fgetc(f),bad=ferror(f);fclose(f);
+    if(more!=EOF||bad||memchr(data,0,n))return -1;data[n]=0;*p=(struct parser){.p=data,.result=*c};if(ch(p,'{'))return -1;
+    for(;;){if(group(p))return -1;ws(p);if(*p->p=='}'){p->p++;break;}if(ch(p,','))return -1;}
+    ws(p);if(*p->p||(p->fields&15)!=15||((p->groups&4)&&!(p->fields&64)))return -1;if(out_n)*out_n=n;return 0;
+}
 int config_apply_deploy(const char *path,struct cam_config *c){
-    FILE *f=fopen(path,"rb");if(!f)return -1;char data[4096];size_t n=fread(data,1,sizeof data-1,f);int more=fgetc(f);int bad=ferror(f);fclose(f);
-    if(more!=EOF||bad||memchr(data,0,n))return -1;data[n]=0;
-    struct parser p={.p=data,.result=*c};if(ch(&p,'{'))return -1;
-    for(;;){if(group(&p))return -1;ws(&p);if(*p.p=='}'){p.p++;break;}if(ch(&p,','))return -1;}
-    ws(&p);if(*p.p||(p.fields&15)!=15||((p.groups&4)&&!(p.fields&64)))return -1;
-    struct in_addr addr;inet_pton(AF_INET,p.result.netmask,&addr);uint32_t inv=~ntohl(addr.s_addr);
-    if((inv&(inv+1))||config_validate(&p.result))return -1;
+    char data[4096];struct parser p;if(parse_deploy(path,c,data,sizeof data,NULL,&p)||!valid_netmask(p.result.netmask)||config_validate(&p.result))return -1;
     *c=p.result;return 0;
 }
 
 /* Replace only the selected authority object. Other groups and target details
  * remain byte-for-byte unchanged. Validation precedes the atomic rename. */
 int config_patch_deploy(const char *path,const struct cam_config *c,int network){
-    if(config_validate(c))return -1;
-    struct in_addr mask;if(inet_pton(AF_INET,c->netmask,&mask)!=1)return -1;uint32_t inv=~ntohl(mask.s_addr);if(inv&(inv+1))return -1;
-    FILE *f=fopen(path,"rb");if(!f)return -1;char data[4096];size_t n=fread(data,1,sizeof data-1,f);int extra=fgetc(f),bad=ferror(f);fclose(f);
-    if(extra!=EOF||bad||memchr(data,0,n))return -1;data[n]=0;
-    struct parser p={.p=data,.result=*c};if(ch(&p,'{'))return -1;
-    for(;;){if(group(&p))return -1;ws(&p);if(*p.p=='}'){p.p++;break;}if(ch(&p,','))return -1;}
-    ws(&p);if(*p.p||(p.fields&15)!=15||((p.groups&4)&&!(p.fields&64)))return -1;
+    char data[4096];size_t n;struct parser p;if(config_validate(c)||!valid_netmask(c->netmask)||parse_deploy(path,c,data,sizeof data,&n,&p))return -1;
     const char *a=network?p.network_start:p.capture_start,*b=network?p.network_end:p.capture_end;
     char object[1536];int len;
     if(network)len=snprintf(object,sizeof object,"\"network\":{\"interface\":\"%s\",\"ip\":\"%s\",\"netmask\":\"%s\",\"gateway\":\"%s\"}",c->interface,c->ip,c->netmask,c->gateway);
@@ -120,7 +115,7 @@ int config_patch_deploy(const char *path,const struct cam_config *c,int network)
     else {const char *end=data+n;while(end>data&&isspace((unsigned char)end[-1]))end--;if(end==data||end[-1]!='}')return -1;size=snprintf(output,sizeof output,"%.*s,%s}\n",(int)(end-data-1),data,object);}
     if(size<0||(size_t)size>=sizeof data)return -1;
     char tmp[512],dir[512];if(strlen(path)>480)return -1;snprintf(tmp,sizeof tmp,"%s.tmp.XXXXXX",path);
-    int fd=mkstemp(tmp);if(fd<0)return -1;f=fdopen(fd,"w");if(!f){close(fd);unlink(tmp);return -1;}
+    int fd=mkstemp(tmp);if(fd<0)return -1;FILE *f=fdopen(fd,"w");if(!f){close(fd);unlink(tmp);return -1;}
     int rc=fwrite(output,1,size,f)!=(size_t)size||fflush(f)||fsync(fd);if(fclose(f))rc=1;
     if(!rc&&rename(tmp,path))rc=1;
     strcpy(dir,path);char *slash=strrchr(dir,'/');if(slash)*slash=0;else strcpy(dir,".");

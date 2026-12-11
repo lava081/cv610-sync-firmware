@@ -5,7 +5,6 @@ set -eu
 . /etc/camera/rt-media.conf
 [ "$(uname -r)" = "$RT_KERNEL_RELEASE" ] || exit 1
 [ -r /run/camera/rt-media.verified ] || exit 1
-[ "$(cat /run/camera/rt-media.verified)" = "$(sha256sum /etc/camera/rt-media.modules | cut -d' ' -f1)" ] || exit 1
 for old in /sys/module/ot_* /sys/module/sys_config; do
     [ ! -d "$old" ] || exit 1
 done

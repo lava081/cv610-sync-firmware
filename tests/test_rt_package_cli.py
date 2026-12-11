@@ -19,19 +19,6 @@ spec.loader.exec_module(package)
 class PackageCLI(unittest.TestCase):
     def invoke(self, *args):
         return subprocess.run([sys.executable, str(ROOT / 'scripts/package-firmware.py'), *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    def test_project_licenses_retained_in_application_archive(self):
-        with tempfile.TemporaryDirectory() as directory:
-            stage = Path(directory) / 'application'
-            package.copy_project_licenses(stage)
-            archive = Path(directory) / 'camera-app.tar.gz'
-            package.archive(stage, archive)
-            expected = {'PROJECT-LICENSE': ROOT / 'LICENSE',
-                        'THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md'}
-            expected.update({'LICENSES/' + path.name: path for path in (ROOT / 'LICENSES').iterdir()})
-            with tarfile.open(archive) as bundle:
-                for name, source in expected.items():
-                    self.assertEqual(bundle.extractfile('./' + name).read(), source.read_bytes())
-
     def test_help_describes_only_rt_inputs(self):
         p = self.invoke('--help')
         self.assertEqual(p.returncode, 0)

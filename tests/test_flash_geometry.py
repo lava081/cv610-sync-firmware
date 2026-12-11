@@ -121,43 +121,6 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unverified'):
             flash.geometry_from_probe(parsed)
 
-    def test_telnet_live_root_refused_before_upload(self):
-        spec = importlib.util.spec_from_file_location('camera_telnet', ROOT / 'scripts/telnet-deploy.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        # A valid existing release image can be used when available. Synthetic
-        # data above only tests format compatibility, never programs a device.
-        import tempfile
-        from types import SimpleNamespace
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'rootfs.ubifs'
-            path.write_bytes(image())
-            calls = []
-            class Telnet:
-                def run(self, command, **kwargs):
-                    calls.append(command)
-                    if command == flash.PROBE_COMMAND:
-                        return ''
-                    raise AssertionError('unexpected staging/write command')
-            # Inject a structured probe to isolate the early active-root guard.
-            original = module.parse_probe
-            module.parse_probe = lambda text: copy.deepcopy(profile())
-            class MountedTelnet(Telnet):
-                def run(self, command, **kwargs):
-                    if command == 'cat /proc/mounts':
-                        calls.append(command)
-                        return 'ubi0:ubifs / ubifs rw 0 0\n'
-                    if command == 'cat /proc/cmdline':
-                        calls.append(command)
-                        return 'root=ubi0:ubifs'
-                    return super().run(command, **kwargs)
-            try:
-                with self.assertRaisesRegex(SystemExit, 'mounted'):
-                    module.flash_rootfs(MountedTelnet(), SimpleNamespace(image=path, volume='/dev/ubi0_0'))
-                self.assertFalse(any('mount -t' in c or 'base64 -d' in c or 'ubiupdatevol' in c for c in calls))
-            finally:
-                module.parse_probe = original
-
 
 if __name__ == '__main__':
     unittest.main()
