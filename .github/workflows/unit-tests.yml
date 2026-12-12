@@ -1,0 +1,72 @@
+name: Host Unit Tests
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Makefile'
+      - 'src/**'
+      - 'include/**'
+      - 'tools/**'
+      - 'board/**'
+      - 'configs/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/unit-tests.yml'
+  pull_request:
+    paths:
+      - 'Makefile'
+      - 'src/**'
+      - 'include/**'
+      - 'tools/**'
+      - 'board/**'
+      - 'configs/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/unit-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Host C & Python Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build host test binaries
+        run: |
+          make -j"$(nproc)" host build/host/test_watchdog_handoff build/host/test_mtd_preflight
+
+      - name: Run host C unit tests
+        run: |
+          set -euo pipefail
+          build/host/test_core
+          build/host/test_frame_sync
+          build/host/test_capture_config
+          build/host/test_gpio_reference
+          build/host/test_clock_check
+          build/host/test_flight_recorder
+          build/host/test_watchdog_handoff
+          build/host/test_mtd_preflight
+
+      - name: Run Python unit tests
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 tests/test_rt_variant.py -v
+          python3 tests/test_flash_camera.py -v
+          python3 tests/test_rt_package_cli.py -v
+          python3 tests/test_flash_geometry.py -v
+          python3 tests/test_factory_preserve.py -v
+          python3 tests/test_runtime_data_preserve.py -v
+          python3 tests/test_kernel_board.py -v
+          python3 tests/test_ram_rescue.py -v
+          python3 tests/media_startup_gate.py
+          sudo python3 tests/test_rescue_watchdog.py -v
